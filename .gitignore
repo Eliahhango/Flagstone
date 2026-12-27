@@ -1,0 +1,21 @@
+# Runtime artifacts
+/flagstone
+/config.json
+/jwt.key
+/workspaces/
+/var/
+*.log
+*.test
+coverage.out
+
+# Node / Next.js
+web/node_modules/
+web/.next/
+web/out/
+web/next-env.d.ts
+node_modules/
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/

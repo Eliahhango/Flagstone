@@ -1,0 +1,115 @@
+package provider
+
+import (
+	"context"
+	"sync"
+)
+
+// Manager owns the currently active provider client. Profiles are persisted in
+// PostgreSQL and hot-applied without restarting the server; environment
+// variables remain a silent fallback when no profile is active.
+type Manager struct {
+	mu        sync.RWMutex
+	client    *Client
+	envCfg    Config
+	envConfig bool
+	maxCalls  int
+	maxTokens int
+	recorder  UsageRecorder
+	source    string
+	profile   string
+}
+
+func NewManager(envCfg Config, maxCalls, maxTokens int, recorder UsageRecorder) *Manager {
+	if maxCalls <= 0 {
+		maxCalls = 4
+	}
+	if maxTokens <= 0 {
+		maxTokens = 8000
+	}
+	cfg := envCfg.Normalized()
+	// The environment path historically only activates with a key, except for
+	// local Ollama/local compatible endpoints.
+	envReady := cfg.Model != "" && (cfg.APIKey != "" || KeyOptional(cfg.Format, cfg.BaseURL))
+	m := &Manager{
+		envCfg:    cfg,
+		envConfig: envReady,
+		maxCalls:  maxCalls,
+		maxTokens: maxTokens,
+		recorder:  recorder,
+		source:    "none",
+	}
+	if envReady {
+		m.client = NewFromConfig(cfg, maxCalls, maxTokens, recorder)
+		m.source = "environment"
+	} else {
+		m.client = NewFromConfig(Config{}, maxCalls, maxTokens, recorder)
+	}
+	return m
+}
+
+// UseProfile switches the active client to a saved profile.
+func (m *Manager) UseProfile(name string, cfg Config) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.client = NewFromConfig(cfg, m.maxCalls, m.maxTokens, m.recorder)
+	m.source = "profile"
+	m.profile = name
+}
+
+// UseEnvironment falls back to environment configuration (or unconfigured).
+func (m *Manager) UseEnvironment() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.profile = ""
+	if m.envConfig {
+		m.client = NewFromConfig(m.envCfg, m.maxCalls, m.maxTokens, m.recorder)
+		m.source = "environment"
+	} else {
+		m.client = NewFromConfig(Config{}, m.maxCalls, m.maxTokens, m.recorder)
+		m.source = "none"
+	}
+}
+
+func (m *Manager) current() (*Client, string, string) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.client, m.source, m.profile
+}
+
+func (m *Manager) Configured() bool {
+	c, _, _ := m.current()
+	return c.Configured()
+}
+
+func (m *Manager) Status() Status {
+	c, source, profile := m.current()
+	s := c.Status()
+	s.Source = source
+	s.ProfileName = profile
+	return s
+}
+
+func (m *Manager) Complete(ctx context.Context, prompt string, maxTokens int) (Result, error) {
+	c, _, _ := m.current()
+	return c.Complete(ctx, prompt, maxTokens)
+}
+
+// Config returns a copy of the active connection settings when configured.
+func (m *Manager) Config() (Config, bool) {
+	c, _, _ := m.current()
+	if !c.Configured() {
+		return Config{}, false
+	}
+	return c.Config(), true
+}
+
+// CloneForRun returns an independent copy of the active configured client with
+// its own fresh call/token budget. The boolean is false when no model is set.
+func (m *Manager) CloneForRun(maxCalls, maxTokens int) (*Client, bool) {
+	c, _, _ := m.current()
+	if !c.Configured() {
+		return nil, false
+	}
+	return c.Clone(maxCalls, maxTokens), true
+}

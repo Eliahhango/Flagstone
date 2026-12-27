@@ -1,0 +1,149 @@
+package db
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+type Challenge struct {
+	ID              int64     `json:"id"`
+	Title           string    `json:"title"`
+	Category        string    `json:"category"`
+	Difficulty      string    `json:"difficulty"`
+	Description     string    `json:"description"`
+	ExpectedFlag    string    `json:"-"`
+	HasExpectedFlag bool      `json:"has_expected_flag"`
+	FlagRegex       string    `json:"flag_regex"`
+	Files           []string  `json:"files"`
+	Status          string    `json:"status"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+const challengeColumns = `id,title,category,difficulty,description,expected_flag,flag_regex,files,status,created_at,updated_at`
+
+func scanChallenge(row pgx.Row) (Challenge, error) {
+	var c Challenge
+	var filesRaw []byte
+	err := row.Scan(&c.ID, &c.Title, &c.Category, &c.Difficulty, &c.Description, &c.ExpectedFlag, &c.FlagRegex, &filesRaw, &c.Status, &c.CreatedAt, &c.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Challenge{}, ErrNotFound
+	}
+	if err != nil {
+		return Challenge{}, err
+	}
+	c.HasExpectedFlag = c.ExpectedFlag != ""
+	c.Files = []string{}
+	if len(filesRaw) > 0 {
+		_ = json.Unmarshal(filesRaw, &c.Files)
+	}
+	if c.Files == nil {
+		c.Files = []string{}
+	}
+	return c, nil
+}
+
+func (d *DB) CreateChallenge(ctx context.Context, c Challenge) (Challenge, error) {
+	files := c.Files
+	if files == nil {
+		files = []string{}
+	}
+	raw, err := json.Marshal(files)
+	if err != nil {
+		return Challenge{}, err
+	}
+	return scanChallenge(d.Pool.QueryRow(ctx, `INSERT INTO challenges(title,category,difficulty,description,expected_flag,flag_regex,files)
+		VALUES($1,$2,$3,$4,$5,$6,$7::jsonb) RETURNING `+challengeColumns,
+		c.Title, c.Category, c.Difficulty, c.Description, c.ExpectedFlag, c.FlagRegex, string(raw)))
+}
+
+func (d *DB) UpdateChallenge(ctx context.Context, c Challenge) (Challenge, error) {
+	return scanChallenge(d.Pool.QueryRow(ctx, `UPDATE challenges SET title=$2,category=$3,difficulty=$4,description=$5,
+		expected_flag=$6,flag_regex=$7,files=$8::jsonb,updated_at=now() WHERE id=$1 RETURNING `+challengeColumns,
+		c.ID, c.Title, c.Category, c.Difficulty, c.Description, c.ExpectedFlag, c.FlagRegex, string(marshalJSONOr(c.Files, "[]"))))
+}
+
+func (d *DB) SetChallengeFiles(ctx context.Context, id int64, files []string) error {
+	if files == nil {
+		files = []string{}
+	}
+	ct, err := d.Pool.Exec(ctx, `UPDATE challenges SET files=$2::jsonb, updated_at=now() WHERE id=$1`, id, marshalJSONOr(files, "[]"))
+	if err != nil {
+		return err
+	}
+	if ct.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (d *DB) SetChallengeStatus(ctx context.Context, id int64, status string) error {
+	ct, err := d.Pool.Exec(ctx, `UPDATE challenges SET status=$2, updated_at=now() WHERE id=$1`, id, status)
+	if err != nil {
+		return err
+	}
+	if ct.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (d *DB) GetChallenge(ctx context.Context, id int64) (Challenge, error) {
+	return scanChallenge(d.Pool.QueryRow(ctx, `SELECT `+challengeColumns+` FROM challenges WHERE id=$1`, id))
+}
+
+func (d *DB) ListChallenges(ctx context.Context) ([]Challenge, error) {
+	rows, err := d.Pool.Query(ctx, `SELECT `+challengeColumns+` FROM challenges ORDER BY id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Challenge{}
+	for rows.Next() {
+		c, err := scanChallenge(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (d *DB) DeleteChallenge(ctx context.Context, id int64) error {
+	ct, err := d.Pool.Exec(ctx, `DELETE FROM challenges WHERE id=$1`, id)
+	if err != nil {
+		return err
+	}
+	if ct.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// NormalizeFiles deduplicates and preserves order.
+func NormalizeFiles(files []string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, f := range files {
+		f = strings.TrimSpace(f)
+		if f == "" || seen[f] {
+			continue
+		}
+		seen[f] = true
+		out = append(out, f)
+	}
+	return out
+}
+
+func marshalJSONOr(v any, fallback string) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return fallback
+	}
+	return string(b)
+}

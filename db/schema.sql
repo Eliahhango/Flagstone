@@ -1,0 +1,123 @@
+-- Flagstone schema. Idempotent migrations (CREATE TABLE IF NOT EXISTS).
+CREATE TABLE IF NOT EXISTS settings (
+    key text PRIMARY KEY,
+    value text NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id bigserial PRIMARY KEY,
+    ts timestamptz NOT NULL DEFAULT now(),
+    actor text NOT NULL,
+    action text NOT NULL,
+    challenge_id bigint,
+    target text NOT NULL DEFAULT '',
+    detail text NOT NULL DEFAULT '{}',
+    prev_hash text NOT NULL DEFAULT '',
+    hash text NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_log_challenge ON audit_log(challenge_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS provider_usage (
+    id bigserial PRIMARY KEY,
+    ts timestamptz NOT NULL DEFAULT now(),
+    provider text NOT NULL,
+    model text NOT NULL,
+    total_tokens int NOT NULL DEFAULT 0,
+    ok boolean NOT NULL DEFAULT true,
+    error text NOT NULL DEFAULT ''
+);
+
+-- User-managed model connections. API keys are stored server-side and never
+-- returned by the API; only a short hint is shown.
+CREATE TABLE IF NOT EXISTS llm_profiles (
+    id bigserial PRIMARY KEY,
+    name text NOT NULL,
+    format text NOT NULL DEFAULT 'openai',
+    base_url text NOT NULL DEFAULT '',
+    model text NOT NULL,
+    api_key text NOT NULL DEFAULT '',
+    api_key_hint text NOT NULL DEFAULT '',
+    max_tokens int NOT NULL DEFAULT 0,
+    is_active boolean NOT NULL DEFAULT false,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_llm_profile_active ON llm_profiles(is_active) WHERE is_active;
+
+-- CTF challenges: description plus optional expected flag/pattern. The expected
+-- flag is never exposed in API responses and is not included in model prompts;
+-- it is only used for server-side verification on submit.
+CREATE TABLE IF NOT EXISTS challenges (
+    id bigserial PRIMARY KEY,
+    title text NOT NULL,
+    category text NOT NULL DEFAULT 'misc',
+    difficulty text NOT NULL DEFAULT 'easy',
+    description text NOT NULL DEFAULT '',
+    expected_flag text NOT NULL DEFAULT '',
+    flag_regex text NOT NULL DEFAULT '',
+    files jsonb NOT NULL DEFAULT '[]'::jsonb,
+    status text NOT NULL DEFAULT 'open',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Autonomous solver runs: a bounded model loop executes real confined tools
+-- inside the challenge workspace and persists every step.
+CREATE TABLE IF NOT EXISTS solver_runs (
+    id bigserial PRIMARY KEY,
+    challenge_id bigint NOT NULL REFERENCES challenges(id) ON DELETE CASCADE,
+    challenge_title text NOT NULL DEFAULT '',
+    challenge_category text NOT NULL DEFAULT '',
+    instructions text NOT NULL DEFAULT '',
+    status text NOT NULL DEFAULT 'queued',
+    max_steps int NOT NULL DEFAULT 6,
+    steps_used int NOT NULL DEFAULT 0,
+    model text NOT NULL DEFAULT '',
+    profile_name text NOT NULL DEFAULT '',
+    total_tokens int NOT NULL DEFAULT 0,
+    flag_candidate text NOT NULL DEFAULT '',
+    flag_verified boolean NOT NULL DEFAULT false,
+    writeup_path text NOT NULL DEFAULT '',
+    summary text NOT NULL DEFAULT '',
+    error text NOT NULL DEFAULT '',
+    approval_id bigint,
+    pending_action text NOT NULL DEFAULT '',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    started_at timestamptz,
+    finished_at timestamptz
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_solver_run_active ON solver_runs(challenge_id) WHERE status IN ('queued','running','awaiting_approval');
+CREATE INDEX IF NOT EXISTS idx_solver_runs_challenge ON solver_runs(challenge_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS solver_steps (
+    id bigserial PRIMARY KEY,
+    run_id bigint NOT NULL REFERENCES solver_runs(id) ON DELETE CASCADE,
+    step_number int NOT NULL,
+    kind text NOT NULL DEFAULT 'tool',
+    thought text NOT NULL DEFAULT '',
+    action text NOT NULL DEFAULT '',
+    input text NOT NULL DEFAULT '',
+    output text NOT NULL DEFAULT '',
+    duration_ms int NOT NULL DEFAULT 0,
+    tokens int NOT NULL DEFAULT 0,
+    error text NOT NULL DEFAULT '',
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_solver_steps_run ON solver_steps(run_id, step_number);
+
+-- Human approval gate for potentially sensitive solver actions (approved HTTP
+-- probes). Nothing leaves the workspace until a human approves the exact URL.
+CREATE TABLE IF NOT EXISTS approvals (
+    id bigserial PRIMARY KEY,
+    challenge_id bigint NOT NULL REFERENCES challenges(id) ON DELETE CASCADE,
+    run_id bigint NOT NULL REFERENCES solver_runs(id) ON DELETE CASCADE,
+    action text NOT NULL,
+    payload text NOT NULL DEFAULT '{}',
+    status text NOT NULL DEFAULT 'pending',
+    note text NOT NULL DEFAULT '',
+    requested_at timestamptz NOT NULL DEFAULT now(),
+    decided_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, id);

@@ -1,0 +1,66 @@
+1:"$Sreact.fragment"
+3:"static/chunks/434-9f86e7b4c0389ae6.js"
+4:"static/chunks/403-ede26b31b714dd7d.js"
+5:"static/chunks/673-b7f4d3d08a1ee81b.js"
+6:"static/chunks/71-691aa4f1c00b166c.js"
+7:"static/chunks/app/layout-08c096a88c09063a.js"
+8:I[5924,["434","$3","403","$4","673","$5","71","$6","177","$7"],"TooltipProvider"]
+9:"PreferencesProvider"
+a:I[7486,["434","$3","403","$4","673","$5","71","$6","177","$7"],"$9"]
+b:I[6549,[],""]
+c:I[3425,[],""]
+10:I[300,[],"ClientPageRoot"]
+11:"static/chunks/app/page-9e196c9483a4a747.js"
+12:I[1459,["974","$11"],"default"]
+17:"ViewportBoundary"
+18:I[232,[],"$17"]
+:HL["/_next/static/css/0aad702edab6376e.css","style"]
+:HL["/_next/static/css/726d8b13f90532d3.css","style"]
+2:T6b1,
+    (function () {
+      try {
+        var root = document.documentElement;
+        var DEFAULTS = {"theme_mode":"light","theme_preset":"default","content_layout":"full-width","navbar_style":"sticky","sidebar_variant":"floating","sidebar_collapsible":"icon","font":"geist"};
+        function readCookie(name) {
+          var match = document.cookie.split("; ").find(function(c) { return c.startsWith(name + "="); });
+          return match ? decodeURIComponent(match.split("=")[1]) : null;
+        }
+        function pick(key, allowed) {
+          var value = readCookie(key);
+          return value && allowed.indexOf(value) !== -1 ? value : DEFAULTS[key];
+        }
+        var mode = pick("theme_mode", ["light", "dark", "system"]);
+        var resolved = mode === "system" && window.matchMedia
+          ? (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")
+          : mode;
+        root.classList.toggle("dark", resolved === "dark");
+        root.style.colorScheme = resolved === "dark" ? "dark" : "light";
+        root.setAttribute("data-theme-mode", mode);
+        root.setAttribute("data-theme-preset", pick("theme_preset", ["default", "brutalist", "soft-pop", "tangerine"]));
+        root.setAttribute("data-content-layout", pick("content_layout", ["centered", "full-width"]));
+        root.setAttribute("data-navbar-style", pick("navbar_style", ["sticky", "scroll"]));
+        root.setAttribute("data-sidebar-variant", pick("sidebar_variant", ["sidebar", "inset", "floating"]));
+        root.setAttribute("data-sidebar-collapsible", pick("sidebar_collapsible", ["icon", "offcanvas"]));
+        root.setAttribute("data-font", DEFAULTS.font);
+      } catch (e) {}
+    })();
+  e:X
+f:[["children",{"s":"__PAGE__","h":160,"d":{"r":["$","$1","c",{"children":[["$","$L10",null,{"Component":"$12","serverProvidedParams":{"searchParams":{},"params":{},"promises":["$@13","$@14"]}}],null,"$L15"]}],"p":"$@16","v":null,"s":"$e"}}]]
+0:{"t":{"t":{"s":"","h":80,"d":{"r":["$","$1","c",{"children":[[["$","link","0",{"rel":"stylesheet","href":"/_next/static/css/0aad702edab6376e.css","precedence":"next"}],["$","link","1",{"rel":"stylesheet","href":"/_next/static/css/726d8b13f90532d3.css","precedence":"next"}]],["$","html",null,{"lang":"en","data-theme-mode":"light","data-theme-preset":"default","data-content-layout":"full-width","data-navbar-style":"sticky","data-sidebar-variant":"floating","data-sidebar-collapsible":"icon","data-font":"geist","suppressHydrationWarning":true,"children":[["$","head",null,{"children":["$","script",null,{"dangerouslySetInnerHTML":{"__html":"$2"}}]}],["$","body",null,{"className":"__variable_4355dc __variable_408b50 min-h-screen antialiased","children":["$","$L8",null,{"children":["$","$La",null,{"children":["$","$Lb",null,{"parallelRouterKey":"children","template":["$","$Lc",null,{}],"notFound":[[["$","title",null,{"children":"404: This page could not be found."}],["$","div",null,{"style":{"fontFamily":"system-ui,\"Segoe UI\",Roboto,Helvetica,Arial,sans-serif,\"Apple Color Emoji\",\"Segoe UI Emoji\"","height":"100vh","textAlign":"center","display":"flex","flexDirection":"column","alignItems":"center","justifyContent":"center"},"children":["$","div",null,{"children":[["$","style",null,{"dangerouslySetInnerHTML":{"__html":"body{color:#000;background:#fff;margin:0}.next-error-h1{border-right:1px solid rgba(0,0,0,.3)}@media (prefers-color-scheme:dark){body{color:#fff;background:#000}.next-error-h1{border-right:1px solid rgba(255,255,255,.3)}}"}}],["$","h1",null,{"className":"next-error-h1","style":{"display":"inline-block","margin":"0 20px 0 0","padding":"0 23px 0 0","fontSize":24,"fontWeight":500,"verticalAlign":"top","lineHeight":"49px"},"children":404}],["$","div",null,{"style":{"display":"inline-block"},"children":["$","h2",null,{"style":{"fontSize":14,"fontWeight":400,"lineHeight":"49px","margin":0},"children":"This page could not be found."}]}]]}]}]],[]]}]}]}]}]]}]]}],"p":"$@d","v":null,"s":"$e"},"c":"$Qf"},"h":{"r":["$","$1","h",{"children":[null,["$","$L18",null,{"children":[["$","meta","0",{"charSet":"utf-8"}],["$","meta","1",{"name":"viewport","content":"width=device-width, initial-scale=1"}]]}],"$L19","$L1a"]}],"p":"$@1b","v":null,"s":"$e"}},"a":"$@1c","u":"$@1d","b":"lxllCPmjsvdJlC21HQNsy"}
+1e:I[232,[],"OutletBoundary"]
+1f:"$Sreact.suspense"
+21:"MetadataBoundary"
+22:I[232,[],"$21"]
+13:{}
+14:"$f:0:1:d:r:props:children:0:props:serverProvidedParams:params"
+15:["$","$L1e",null,{"children":["$","$1f",null,{"name":"Next.MetadataOutlet","children":"$@20"}]}]
+19:["$","$L22",null,{"children":[["$","div",null,{"hidden":true,"children":["$","$1f",null,{"name":"Next.Metadata","children":[["$","title","0",{"children":"Flagstone — Solve, verify, prove"}],["$","meta","1",{"name":"description","content":"Self-hosted autonomous CTF challenge solver: confined tool execution, approval-gated network probes, verified flags, and full writeups."}]]}]}],null]}]
+1a:["$","meta",null,{"name":"next-size-adjust","content":""}]
+e:300
+20:null
+1d:true
+e:C
+1c:0
+d:"$undefined"
+1b:"$undefined"
+16:"$undefined"

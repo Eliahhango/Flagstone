@@ -1,0 +1,98 @@
+package provider
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+)
+
+type rec struct {
+	mu     sync.Mutex
+	calls  int
+	tokens int
+	failed int
+}
+
+func (r *rec) RecordProviderUsage(_ context.Context, _, _ string, tokens int, ok bool, _ string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls++
+	r.tokens += tokens
+	if !ok {
+		r.failed++
+	}
+	return nil
+}
+
+func TestUnconfiguredFailsHonestly(t *testing.T) {
+	c := New("", "", "", 2, 100, nil)
+	if c.Configured() {
+		t.Fatal("expected unconfigured")
+	}
+	if _, err := c.Complete(context.Background(), "hi", 8); !errors.Is(err, ErrNotConfigured) {
+		t.Fatalf("expected ErrNotConfigured, got %v", err)
+	}
+}
+
+func TestCompleteAndBudget(t *testing.T) {
+	var requests int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if r.URL.Path != "/chat/completions" {
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer test-key" {
+			t.Fatal("missing bearer key")
+		}
+		var req chatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatal(err)
+		}
+		if req.Model != "test-model" {
+			t.Fatalf("unexpected model %s", req.Model)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"test-model","choices":[{"message":{"content":"OK"}}],"usage":{"total_tokens":7}}`))
+	}))
+	defer srv.Close()
+
+	r := &rec{}
+	c := New(srv.URL, "test-model", "test-key", 2, 100, r)
+	res, err := c.Complete(context.Background(), "hello", 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Content != "OK" || res.TotalTokens != 7 || res.CallsUsed != 1 || res.TokensUsed != 7 {
+		t.Fatalf("unexpected result %+v", res)
+	}
+	if _, err := c.Complete(context.Background(), "hello", 16); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Complete(context.Background(), "hello", 16); !errors.Is(err, ErrBudgetExceeded) {
+		t.Fatalf("expected budget exceeded, got %v", err)
+	}
+	if requests != 2 {
+		t.Fatalf("expected 2 HTTP requests, got %d", requests)
+	}
+	if r.calls != 2 || r.tokens != 14 || r.failed != 0 {
+		t.Fatalf("unexpected usage record %+v", r)
+	}
+}
+
+func TestProviderErrorRecorded(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"rate limited"}}`))
+	}))
+	defer srv.Close()
+	r := &rec{}
+	c := New(srv.URL, "m", "k", 1, 100, r)
+	_, err := c.Complete(context.Background(), "x", 8)
+	if err == nil || r.failed != 1 || r.calls != 1 {
+		t.Fatalf("expected recorded failure, err=%v rec=%+v", err, r)
+	}
+}
