@@ -88,7 +88,7 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.solver.SetDefaultMaxSteps(*req.DefaultMaxSteps)
-	_, _ = s.store.AppendAudit(r.Context(), "admin", "settings.update", nil, "settings", map[string]any{
+	_, _ = s.store.AppendAudit(r.Context(), authSubject, "settings.update", nil, "settings", map[string]any{
 		"default_max_steps": *req.DefaultMaxSteps,
 	})
 	logbuf.Infof("settings", "updated default_max_steps=%d", *req.DefaultMaxSteps)
@@ -139,7 +139,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "store password failed")
 		return
 	}
-	_, _ = s.store.AppendAudit(r.Context(), "admin", "auth.password_change", nil, "admin", map[string]any{})
+	_, _ = s.store.AppendAudit(r.Context(), authSubject, "auth.password_change", nil, authSubject, map[string]any{})
 	logbuf.Infof("auth", "admin password changed")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

@@ -29,7 +29,7 @@ func (s *Server) handleCreateChallenge(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	ch, err := s.solver.CreateChallenge(r.Context(), "admin", in)
+	ch, err := s.solver.CreateChallenge(r.Context(), authSubject, in)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -64,7 +64,7 @@ func (s *Server) handleUpdateChallenge(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	ch, err := s.solver.UpdateChallenge(r.Context(), "admin", id, in)
+	ch, err := s.solver.UpdateChallenge(r.Context(), authSubject, id, in)
 	if err != nil {
 		mapError(w, err)
 		return
@@ -78,7 +78,7 @@ func (s *Server) handleDeleteChallenge(w http.ResponseWriter, r *http.Request) {
 		mapError(w, err)
 		return
 	}
-	if err := s.solver.DeleteChallenge(r.Context(), "admin", id); err != nil {
+	if err := s.solver.DeleteChallenge(r.Context(), authSubject, id); err != nil {
 		mapError(w, err)
 		return
 	}
@@ -110,7 +110,7 @@ func (s *Server) handleAddChallengeFile(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	ch, err := s.solver.AddChallengeFile(r.Context(), "admin", id, att)
+	ch, err := s.solver.AddChallengeFile(r.Context(), authSubject, id, att)
 	if err != nil {
 		mapError(w, err)
 		return
@@ -168,7 +168,7 @@ func (s *Server) handleStartRun(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	run, err := s.solver.StartRun(r.Context(), "admin", id, req.MaxSteps, req.Instructions)
+	run, err := s.solver.StartRun(r.Context(), authSubject, id, req.MaxSteps, req.Instructions)
 	if err != nil {
 		mapError(w, err)
 		return
@@ -226,7 +226,7 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 		mapError(w, err)
 		return
 	}
-	run, err := s.solver.CancelRun(r.Context(), "admin", id)
+	run, err := s.solver.CancelRun(r.Context(), authSubject, id)
 	if err != nil {
 		mapError(w, err)
 		return
@@ -300,7 +300,7 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	approval, err := s.solver.DecideApproval(r.Context(), "admin", id, req.Approve, req.Note)
+	approval, err := s.solver.DecideApproval(r.Context(), authSubject, id, req.Approve, req.Note)
 	if err != nil {
 		mapError(w, err)
 		return

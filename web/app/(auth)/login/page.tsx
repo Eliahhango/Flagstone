@@ -99,13 +99,13 @@ export default function LoginPage() {
           <div className="space-y-4 text-center">
             <h2 className="text-2xl font-medium tracking-tight">Welcome back to Flagstone</h2>
             <p className="mx-auto max-w-xl text-muted-foreground">
-              Sign in to your self-hosted CTF solver workspace.
+              Sign in to your Flagstone workspace.
             </p>
           </div>
           <form onSubmit={handleSubmit} className="flex flex-col gap-4">
             <div className="space-y-1.5">
               <Label htmlFor="username">Username</Label>
-              <Input id="username" value="admin" readOnly className="bg-muted text-muted-foreground" />
+              <Input id="username" value="Flagstone" readOnly className="bg-muted text-muted-foreground" />
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="password">Password</Label>
@@ -114,7 +114,7 @@ export default function LoginPage() {
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="Enter your admin password"
+                placeholder="Enter your password"
                 autoFocus
                 autoComplete="current-password"
               />
@@ -143,7 +143,7 @@ export default function LoginPage() {
             </Button>
           </form>
           <p className="text-center text-xs text-muted-foreground">
-            Self-hosted · credentials stay on this server
+            Credentials stay on this server
           </p>
         </div>
       </div>
@@ -157,13 +157,13 @@ export default function LoginPage() {
             <div className="space-y-0.5">
               <DialogTitle className="text-base">Authorized-use notice</DialogTitle>
               <DialogDescription className="text-xs">
-                Flagstone is a self-hosted capture-the-flag challenge solver.
+                Flagstone is a capture-the-flag challenge solver.
               </DialogDescription>
             </div>
           </DialogHeader>
           <div className="max-h-[55vh] space-y-4 overflow-y-auto px-6 py-5 text-sm leading-relaxed text-muted-foreground">
             <p className="rounded-lg border bg-muted/40 p-3 text-foreground/80">
-              On first launch you choose the admin password locally. Flagstone stores only a bcrypt hash in PostgreSQL.
+              On first launch you choose the access password locally. Flagstone stores only a bcrypt hash in PostgreSQL.
             </p>
             <section className="space-y-1.5">
               <h4 className="flex items-center gap-2 font-medium text-foreground">1. Confined workspace</h4>

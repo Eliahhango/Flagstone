@@ -68,7 +68,7 @@ export default function SetupPage() {
           <img src="/flagstone-login-top.svg" alt="Flagstone" width={176} height={176} className="relative" />
         </div>
         <p className="mt-8 text-2xl font-semibold tracking-tight text-white">Flagstone</p>
-        <p className="mt-2 max-w-xs text-sm text-white/70">Your self-hosted CTF solver workspace.</p>
+        <p className="mt-2 max-w-xs text-sm text-white/70">Your Flagstone CTF solver workspace.</p>
       </div>
 
       {/* Right panel */}
@@ -76,7 +76,7 @@ export default function SetupPage() {
         <div className="w-full max-w-md space-y-10 py-24 lg:py-32">
           <div className="space-y-4 text-center">
             <h2 className="text-2xl font-medium tracking-tight">
-              {unavailable ? "Setup unavailable" : "Set up your admin password"}
+              {unavailable ? "Setup unavailable" : "Set up your password"}
             </h2>
             <p className="mx-auto max-w-xl text-muted-foreground">
               {unavailable

@@ -121,7 +121,7 @@ export default function SettingsPage() {
             </Card>
             <Card size="sm">
               <CardHeader>
-                <CardDescription>Admin auth</CardDescription>
+                <CardDescription>Authentication</CardDescription>
                 <CardTitle className="text-base">
                   <Badge variant={settings.auth_initialized ? "default" : "outline"}>
                     {settings.auth_initialized ? "initialized" : "not initialized"}
@@ -177,7 +177,7 @@ export default function SettingsPage() {
             <Card>
               <CardHeader>
                 <CardTitle className="flex items-center gap-2">
-                  <KeyRound className="size-4" /> Change admin password
+                  <KeyRound className="size-4" /> Change password
                 </CardTitle>
                 <CardDescription>
                   Verifies the current bcrypt hash and stores a new bcrypt hash in settings. Never returns password

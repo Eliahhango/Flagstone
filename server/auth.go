@@ -156,7 +156,7 @@ func (s *Server) handleAuthInit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "store password failed")
 		return
 	}
-	_, _ = s.store.AppendAudit(r.Context(), "system", "auth.init", nil, "admin", map[string]any{})
+	_, _ = s.store.AppendAudit(r.Context(), "system", "auth.init", nil, authSubject, map[string]any{})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -194,7 +194,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(jwtTTL.Seconds()),
 	})
-	_, _ = s.store.AppendAudit(r.Context(), "admin", "auth.login", nil, "admin", map[string]any{})
+	_, _ = s.store.AppendAudit(r.Context(), authSubject, "auth.login", nil, authSubject, map[string]any{})
 	writeJSON(w, http.StatusOK, map[string]any{"token": tok, "expires_in": int(jwtTTL.Seconds())})
 }
 

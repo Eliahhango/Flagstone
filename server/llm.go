@@ -159,7 +159,7 @@ func (s *Server) handleCreateLLMProfile(w http.ResponseWriter, r *http.Request) 
 		}
 		s.provider.UseProfile(saved.Name, llmProviderConfig(saved))
 	}
-	_, _ = s.store.AppendAudit(r.Context(), "admin", "llm.profile.create", nil, "llm_profile:"+saved.Name, map[string]any{
+	_, _ = s.store.AppendAudit(r.Context(), authSubject, "llm.profile.create", nil, "llm_profile:"+saved.Name, map[string]any{
 		"profile_id": saved.ID, "format": saved.Format, "model": saved.Model, "base_url": saved.BaseURL,
 		"active": saved.IsActive, "has_api_key": saved.APIKey != "",
 	})
@@ -206,7 +206,7 @@ func (s *Server) handleUpdateLLMProfile(w http.ResponseWriter, r *http.Request) 
 		}
 		s.provider.UseProfile(saved.Name, llmProviderConfig(saved))
 	}
-	_, _ = s.store.AppendAudit(r.Context(), "admin", "llm.profile.update", nil, "llm_profile:"+saved.Name, map[string]any{
+	_, _ = s.store.AppendAudit(r.Context(), authSubject, "llm.profile.update", nil, "llm_profile:"+saved.Name, map[string]any{
 		"profile_id": saved.ID, "format": saved.Format, "model": saved.Model, "base_url": saved.BaseURL,
 		"active": saved.IsActive, "has_api_key": saved.APIKey != "",
 	})
@@ -234,7 +234,7 @@ func (s *Server) handleActivateLLMProfile(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.provider.UseProfile(p.Name, llmProviderConfig(p))
-	_, _ = s.store.AppendAudit(r.Context(), "admin", "llm.profile.activate", nil, "llm_profile:"+p.Name, map[string]any{
+	_, _ = s.store.AppendAudit(r.Context(), authSubject, "llm.profile.activate", nil, "llm_profile:"+p.Name, map[string]any{
 		"profile_id": p.ID, "format": p.Format, "model": p.Model,
 	})
 	logbuf.Infof("llm", "activated model connection %q (%s / %s)", p.Name, p.Format, p.Model)
@@ -264,7 +264,7 @@ func (s *Server) handleDeleteLLMProfile(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusInternalServerError, "delete model connection failed")
 		return
 	}
-	_, _ = s.store.AppendAudit(r.Context(), "admin", "llm.profile.delete", nil, "llm_profile:"+p.Name, map[string]any{
+	_, _ = s.store.AppendAudit(r.Context(), authSubject, "llm.profile.delete", nil, "llm_profile:"+p.Name, map[string]any{
 		"profile_id": p.ID, "format": p.Format, "model": p.Model,
 	})
 	logbuf.Infof("llm", "deleted model connection %q", p.Name)

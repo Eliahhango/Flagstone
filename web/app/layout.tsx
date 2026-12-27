@@ -21,7 +21,7 @@ const geistMono = localFont({
 
 export const metadata: Metadata = {
   title: "Flagstone — Solve, verify, prove",
-  description: "Self-hosted autonomous CTF challenge solver: confined tool execution, approval-gated network probes, verified flags, and full writeups.",
+  description: "Autonomous CTF challenge solver: confined tool execution, approval-gated network probes, verified flags, and full writeups.",
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
