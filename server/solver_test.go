@@ -170,13 +170,15 @@ func TestAutonomousSolveProducesVerifiedPocAndWriteup(t *testing.T) {
 
 	fake, fakeSrv := newFakeLLM(t,
 		`{"thought":"List workspace files.","action":"list_files"}`,
+		`{"thought":"Search text artifacts for clues.","action":"search_files","query":"local decoder","path":"."}`,
 		`{"thought":"Write a complete reproducible PoC.","action":"write_file","path":"solve.py","content":"print('flag{local_script_works}')\n"}`,
 		`{"thought":"Run the PoC in the sandbox.","action":"run_python","path":"solve.py","args":[],"timeout_seconds":5}`,
+		`{"thought":"Confirm the script in the shell sandbox.","action":"run_command","command":"echo cmd-ok && python3 solve.py","timeout_seconds":5}`,
 		"{\"thought\":\"Submit the verified flag with a full writeup.\",\"action\":\"submit\",\"flag\":\"flag{local_script_works}\",\"writeup\":\"# Vulnerability\\n\\nThe challenge artifact encodes the flag locally. solve.py derives and prints it.\\n\\n# Reproduce\\n\\nRun python3 solve.py.\",\"summary\":\"Solved by writing and running a local decoder PoC.\"}",
 	)
 	createFakeProfile(t, e, fakeSrv.URL)
 
-	status, body = e.do(t, http.MethodPost, fmt.Sprintf("/api/challenges/%d/runs", chID), e.token, map[string]any{"max_steps": 6})
+	status, body = e.do(t, http.MethodPost, fmt.Sprintf("/api/challenges/%d/runs", chID), e.token, map[string]any{"max_steps": 8})
 	if status != http.StatusAccepted {
 		t.Fatalf("start run: %d %s", status, body)
 	}
@@ -194,14 +196,23 @@ func TestAutonomousSolveProducesVerifiedPocAndWriteup(t *testing.T) {
 		t.Fatalf("expected persisted plan+tool steps, got %d: %s", len(steps), res)
 	}
 	ranTool := false
+	searched := false
+	ranCmd := false
 	for _, raw := range steps {
 		st := raw.(map[string]any)
-		if st["kind"] == "run_python" && strings.Contains(st["output"].(string), "exit_code=0") && strings.Contains(st["output"].(string), secretFlag) {
+		out, _ := st["output"].(string)
+		if st["kind"] == "run_python" && strings.Contains(out, "exit_code=0") && strings.Contains(out, secretFlag) {
 			ranTool = true
 		}
+		if st["kind"] == "search_files" && strings.Contains(out, "note.txt:1:") {
+			searched = true
+		}
+		if st["kind"] == "run_command" && strings.Contains(out, "cmd-ok") && strings.Contains(out, secretFlag) {
+			ranCmd = true
+		}
 	}
-	if !ranTool {
-		t.Fatalf("expected real sandboxed python output in steps: %s", res)
+	if !ranTool || !searched || !ranCmd {
+		t.Fatalf("expected real sandboxed python, command, and search output in steps: %s", res)
 	}
 
 	// Expected flag must never be sent to the model prompt.

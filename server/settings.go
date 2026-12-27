@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/Eliahhango/Flagstone/logbuf"
 	"github.com/Eliahhango/Flagstone/provider"
+	"github.com/Eliahhango/Flagstone/solver"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -17,6 +19,7 @@ const settingDefaultMaxSteps = "solver.max_steps"
 
 type settingsResponse struct {
 	DefaultMaxSteps int    `json:"default_max_steps"`
+	MaxStepsLimit   int    `json:"max_steps_limit"`
 	WorkspaceRoot   string `json:"workspace_root"`
 	ListenAddr      string `json:"listen_addr"`
 	MaxBodyBytes    int64  `json:"max_body_bytes"`
@@ -31,6 +34,7 @@ func (s *Server) buildSettings(r *http.Request) (settingsResponse, error) {
 	st := s.provider.Status()
 	resp := settingsResponse{
 		DefaultMaxSteps: s.solver.DefaultMaxSteps(),
+		MaxStepsLimit:   solver.MaxStepsLimit,
 		WorkspaceRoot:   s.cfg.WorkspaceRoot,
 		ListenAddr:      s.cfg.ListenAddr,
 		MaxBodyBytes:    s.cfg.MaxBodyBytes,
@@ -40,7 +44,7 @@ func (s *Server) buildSettings(r *http.Request) (settingsResponse, error) {
 		ProfileName:     st.ProfileName,
 	}
 	if raw, ok, err := s.store.GetSetting(r.Context(), settingDefaultMaxSteps); err == nil && ok {
-		if n, perr := strconv.Atoi(strings.TrimSpace(raw)); perr == nil && n >= 1 && n <= 12 {
+		if n, perr := strconv.Atoi(strings.TrimSpace(raw)); perr == nil && n >= 1 && n <= solver.MaxStepsLimit {
 			resp.DefaultMaxSteps = n
 		}
 	} else if err != nil {
@@ -75,8 +79,8 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "no fields to update")
 		return
 	}
-	if *req.DefaultMaxSteps < 1 || *req.DefaultMaxSteps > 12 {
-		writeErr(w, http.StatusBadRequest, "default_max_steps must be 1-12")
+	if *req.DefaultMaxSteps < 1 || *req.DefaultMaxSteps > solver.MaxStepsLimit {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("default_max_steps must be 1-%d", solver.MaxStepsLimit))
 		return
 	}
 	if err := s.store.SetSetting(r.Context(), settingDefaultMaxSteps, strconv.Itoa(*req.DefaultMaxSteps)); err != nil {

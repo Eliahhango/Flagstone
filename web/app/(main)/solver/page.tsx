@@ -41,9 +41,22 @@ function isActive(status?: string) {
   return !!status && ACTIVE_STATUSES.has(status);
 }
 
+const STEP_LABELS: Record<string, string> = {
+  plan: "model plan",
+  list_files: "list files",
+  read_file: "read file",
+  write_file: "write file",
+  search_files: "search files",
+  run_python: "python sandbox",
+  run_command: "shell sandbox",
+  http_probe: "HTTP probe",
+  tcp_probe: "TCP probe",
+  approval: "approval",
+  submit: "submit",
+};
+
 function stepKindLabel(kind: string) {
-  if (kind === "plan") return "model plan";
-  return kind.replaceAll("_", " ");
+  return STEP_LABELS[kind] ?? kind.replaceAll("_", " ");
 }
 
 export default function SolverPage() {

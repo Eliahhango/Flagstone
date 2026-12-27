@@ -3,7 +3,7 @@
 import * as React from "react";
 import Link from "next/link";
 
-import { CheckCircle2, ClipboardList, Globe, ShieldAlert, XCircle } from "lucide-react";
+import { CheckCircle2, ClipboardList, Globe, Network, XCircle } from "lucide-react";
 
 import { PageHeader } from "@/components/shared/page-header";
 import { EmptyState, ErrorAlert, TableSkeleton } from "@/components/shared/states";
@@ -37,6 +37,11 @@ const TABS = [
 interface ProbePayload {
   url?: string;
   method?: string;
+  headers?: Record<string, string> | null;
+  body?: string;
+  host?: string;
+  port?: number;
+  data?: string;
   thought?: string;
   run_id?: number;
 }
@@ -53,7 +58,16 @@ function parsePayload(raw: string): ProbePayload {
 
 function actionLabel(action: string) {
   if (action === "network_probe") return "HTTP network probe";
+  if (action === "tcp_probe") return "TCP connection probe";
+  if (action === "http_probe") return "HTTP network probe";
   return action.replaceAll("_", " ");
+}
+
+function targetSummary(a: RunApproval): string {
+  const p = parsePayload(a.payload);
+  if (p.url) return `${(p.method || "GET").toUpperCase()} ${p.url}`;
+  if (p.host) return `TCP ${p.host}:${p.port ?? "?"}`;
+  return a.payload || "—";
 }
 
 export default function ApprovalsPage() {
@@ -71,6 +85,7 @@ export default function ApprovalsPage() {
   const approvals = data?.approvals ?? [];
   const pendingCount = data?.pending_count ?? 0;
   const targetPayload = target ? parsePayload(target.payload) : {};
+  const targetIsTCP = target?.action === "tcp_probe" || !!targetPayload.host;
 
   async function decide(approve: boolean) {
     if (!target) return;
@@ -82,7 +97,7 @@ export default function ApprovalsPage() {
       notifyRefresh();
       setNotice(
         approve
-          ? `Approved approval #${target.id}. The bounded GET probe runs once and the solver resumes.`
+          ? `Approved approval #${target.id}. One bounded ${targetIsTCP ? "TCP" : "HTTP"} probe runs against the exact target and the solver resumes.`
           : `Rejected approval #${target.id}. The solver run stops without making any network request.`,
       );
       setTarget(null);
@@ -99,7 +114,7 @@ export default function ApprovalsPage() {
     <div className="space-y-4">
       <PageHeader
         title="Approvals"
-        description="Human gate for solver network probes. Nothing leaves the server until the exact URL is approved, and every decision is recorded in the hash-chained audit log."
+        description="Human gate for solver network probes. Nothing leaves the server until the exact HTTP target or TCP host/port and payload is approved, and every decision is recorded in the hash-chained audit log."
       />
 
       {error ? <ErrorAlert message={error} onRetry={() => reload()} /> : null}
@@ -133,7 +148,7 @@ export default function ApprovalsPage() {
         <EmptyState
           icon={<ClipboardList className="size-5" />}
           title="No approvals in this view"
-          description="When the autonomous solver wants to probe a URL, it pauses here for an explicit human decision before making any network request."
+          description="When the autonomous solver wants to probe an HTTP service or TCP endpoint, it pauses here for an explicit human decision before making any network request."
         />
       ) : (
         <div className="rounded-xl border">
@@ -142,7 +157,7 @@ export default function ApprovalsPage() {
               <TableRow>
                 <TableHead className="w-16">ID</TableHead>
                 <TableHead>Action</TableHead>
-                <TableHead>Target URL</TableHead>
+                <TableHead>Target</TableHead>
                 <TableHead className="hidden md:table-cell">Challenge / Run</TableHead>
                 <TableHead>Status</TableHead>
                 <TableHead className="hidden lg:table-cell">Requested</TableHead>
@@ -150,50 +165,47 @@ export default function ApprovalsPage() {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {approvals.map((a) => {
-                const payload = parsePayload(a.payload);
-                return (
-                  <TableRow key={a.id}>
-                    <TableCell className="font-mono text-xs tabular-nums">#{a.id}</TableCell>
-                    <TableCell className="whitespace-nowrap">{actionLabel(a.action)}</TableCell>
-                    <TableCell className="max-w-xs truncate font-mono text-xs" title={payload.url}>
-                      {payload.url || a.payload || "—"}
-                    </TableCell>
-                    <TableCell className="hidden text-xs md:table-cell">
-                      <Link href={`/challenges/?id=${a.challenge_id}`} className="hover:underline">
-                        challenge #{a.challenge_id}
-                      </Link>
-                      {" · "}
-                      <Link href={`/solver/?run=${a.run_id}`} className="hover:underline">
-                        run #{a.run_id}
-                      </Link>
-                    </TableCell>
-                    <TableCell>
-                      <StatusBadge value={a.status} />
-                    </TableCell>
-                    <TableCell className="hidden whitespace-nowrap text-muted-foreground text-xs lg:table-cell">
-                      {fmtTime(a.requested_at)}
-                    </TableCell>
-                    <TableCell className="text-right">
-                      {a.status === "pending" ? (
-                        <Button
-                          size="xs"
-                          variant="outline"
-                          onClick={() => {
-                            setTarget(a);
-                            setNote("");
-                            setActionError("");
-                          }}
-                        >
-                          Review
-                        </Button>
-                      ) : (
-                        <span className="text-muted-foreground text-xs">{a.note || "—"}</span>
-                      )}
-                    </TableCell>
-                  </TableRow>
-                );
-              })}
+              {approvals.map((a) => (
+                <TableRow key={a.id}>
+                  <TableCell className="font-mono text-xs tabular-nums">#{a.id}</TableCell>
+                  <TableCell className="whitespace-nowrap">{actionLabel(a.action)}</TableCell>
+                  <TableCell className="max-w-xs truncate font-mono text-xs" title={targetSummary(a)}>
+                    {targetSummary(a)}
+                  </TableCell>
+                  <TableCell className="hidden text-xs md:table-cell">
+                    <Link href={`/challenges/?id=${a.challenge_id}`} className="hover:underline">
+                      challenge #{a.challenge_id}
+                    </Link>
+                    {" · "}
+                    <Link href={`/solver/?run=${a.run_id}`} className="hover:underline">
+                      run #{a.run_id}
+                    </Link>
+                  </TableCell>
+                  <TableCell>
+                    <StatusBadge value={a.status} />
+                  </TableCell>
+                  <TableCell className="hidden whitespace-nowrap text-muted-foreground text-xs lg:table-cell">
+                    {fmtTime(a.requested_at)}
+                  </TableCell>
+                  <TableCell className="text-right">
+                    {a.status === "pending" ? (
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        onClick={() => {
+                          setTarget(a);
+                          setNote("");
+                          setActionError("");
+                        }}
+                      >
+                        Review
+                      </Button>
+                    ) : (
+                      <span className="text-muted-foreground text-xs">{a.note || "—"}</span>
+                    )}
+                  </TableCell>
+                </TableRow>
+              ))}
             </TableBody>
           </Table>
         </div>
@@ -204,7 +216,7 @@ export default function ApprovalsPage() {
           <DialogHeader>
             <div className="flex items-center gap-3">
               <div className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
-                <Globe className="size-5" />
+                {targetIsTCP ? <Network className="size-5" /> : <Globe className="size-5" />}
               </div>
               <div className="space-y-0.5">
                 <DialogTitle>
@@ -221,20 +233,57 @@ export default function ApprovalsPage() {
           <div className="space-y-3">
             {target ? (
               <div className="space-y-2 rounded-lg border bg-muted/40 p-3 text-sm">
-                <div>
-                  <span className="text-muted-foreground text-xs">Exact URL</span>
-                  <p className="break-all font-mono text-xs">{targetPayload.url || "—"}</p>
-                </div>
-                <div className="flex flex-wrap gap-4 text-xs">
-                  <div>
-                    <span className="text-muted-foreground">Method</span>
-                    <p className="font-mono">{targetPayload.method || "GET"}</p>
-                  </div>
-                  <div>
-                    <span className="text-muted-foreground">Timeout</span>
-                    <p className="font-mono">bounded single request</p>
-                  </div>
-                </div>
+                {targetIsTCP ? (
+                  <>
+                    <div>
+                      <span className="text-muted-foreground text-xs">Exact target</span>
+                      <p className="break-all font-mono text-xs">
+                        {targetPayload.host}:{targetPayload.port}
+                      </p>
+                    </div>
+                    <div>
+                      <span className="text-muted-foreground text-xs">Data to send ({targetPayload.data?.length ?? 0} bytes)</span>
+                      <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap rounded-md bg-background/60 p-2 font-mono text-xs">
+                        {targetPayload.data || "(connect and read banner only)"}
+                      </pre>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div>
+                      <span className="text-muted-foreground text-xs">Exact URL</span>
+                      <p className="break-all font-mono text-xs">{targetPayload.url || "—"}</p>
+                    </div>
+                    <div className="flex flex-wrap gap-4 text-xs">
+                      <div>
+                        <span className="text-muted-foreground">Method</span>
+                        <p className="font-mono">{(targetPayload.method || "GET").toUpperCase()}</p>
+                      </div>
+                      <div>
+                        <span className="text-muted-foreground">Timeout</span>
+                        <p className="font-mono">bounded single request</p>
+                      </div>
+                    </div>
+                    {targetPayload.headers && Object.keys(targetPayload.headers).length > 0 ? (
+                      <div>
+                        <span className="text-muted-foreground text-xs">Headers</span>
+                        <pre className="mt-1 max-h-28 overflow-auto whitespace-pre-wrap rounded-md bg-background/60 p-2 font-mono text-[11px]">
+                          {Object.entries(targetPayload.headers)
+                            .map(([k, v]) => `${k}: ${v}`)
+                            .join("\n")}
+                        </pre>
+                      </div>
+                    ) : null}
+                    {targetPayload.body ? (
+                      <div>
+                        <span className="text-muted-foreground text-xs">Body ({targetPayload.body.length} bytes)</span>
+                        <pre className="mt-1 max-h-28 overflow-auto whitespace-pre-wrap rounded-md bg-background/60 p-2 font-mono text-[11px]">
+                          {targetPayload.body}
+                        </pre>
+                      </div>
+                    ) : null}
+                  </>
+                )}
                 {targetPayload.thought ? (
                   <div>
                     <span className="text-muted-foreground text-xs">Model reasoning</span>
@@ -246,8 +295,8 @@ export default function ApprovalsPage() {
             <div className="rounded-lg border bg-muted/40 p-3 text-sm">
               <p className="font-medium">What happens on approve</p>
               <p className="mt-1 text-muted-foreground">
-                Flagstone makes one bounded GET request to the exact URL shown above, records the response in the run
-                transcript, and resumes the solver loop. No other host or URL is contacted.
+                Flagstone makes one bounded {targetIsTCP ? "TCP connection, sends the exact data shown above, and reads the response" : "HTTP request with the exact method, URL, headers, and body shown above"}, records the response
+                in the run transcript, and resumes the solver loop. No other host, port, or URL is contacted.
               </p>
               <p className="mt-2 font-medium">What happens on reject</p>
               <p className="mt-1 text-muted-foreground">

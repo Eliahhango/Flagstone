@@ -46,7 +46,7 @@ func New(cfg config.Config, store *db.DB) (*Server, error) {
 	startupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if raw, ok, err := store.GetSetting(startupCtx, settingDefaultMaxSteps); err == nil && ok {
-		if n, perr := strconv.Atoi(strings.TrimSpace(raw)); perr == nil && n >= 1 && n <= 12 {
+		if n, perr := strconv.Atoi(strings.TrimSpace(raw)); perr == nil && n >= 1 && n <= solver.MaxStepsLimit {
 			defaultSteps = n
 		}
 	} else if err != nil {

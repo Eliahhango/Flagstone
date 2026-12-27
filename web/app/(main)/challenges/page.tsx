@@ -90,7 +90,7 @@ export default function ChallengesPage() {
   const [formError, setFormError] = React.useState("");
   const [saving, setSaving] = React.useState(false);
 
-  const [runSteps, setRunSteps] = React.useState("6");
+  const [runSteps, setRunSteps] = React.useState("10");
   const [runInstructions, setRunInstructions] = React.useState("");
   const [runBusy, setRunBusy] = React.useState(false);
   const [runError, setRunError] = React.useState("");
@@ -198,8 +198,8 @@ export default function ChallengesPage() {
     try {
       const atts = await Promise.all(files.map(readFileBase64));
       for (const att of atts) {
-        if (att.content.length > 1_400_000) {
-          throw new Error(`${att.path} is larger than 1 MB after encoding`);
+        if (att.content.length > 11_000_000) {
+          throw new Error(`${att.path} is larger than 8 MB after encoding`);
         }
       }
       setPendingFiles((prev) => [...prev, ...atts]);
@@ -302,7 +302,7 @@ export default function ChallengesPage() {
     setRunError("");
     try {
       const res = await api.startRun(detail.challenge.id, {
-        max_steps: Number(runSteps) || 6,
+        max_steps: Number(runSteps) || 10,
         instructions: runInstructions,
       });
       notifyRefresh();
@@ -510,20 +510,21 @@ export default function ChallengesPage() {
                   <CardHeader>
                     <CardTitle className="text-base">Start autonomous solver run</CardTitle>
                     <CardDescription>
-                      The connected model runs a bounded loop of real confined tools (filesystem and bubblewrap
-                      sandboxed Python). HTTP probes pause for human approval.
+                      The connected model runs a bounded loop of real confined tools: filesystem read/write/search,
+                      bubblewrap-sandboxed Python and shell commands (no network, read-only system), plus approval-gated
+                      HTTP and TCP probes. Every step is persisted.
                     </CardDescription>
                   </CardHeader>
                   <CardContent>
                     <form onSubmit={startRun} className="space-y-4">
                       <div className="grid gap-4 sm:grid-cols-3">
                         <div className="space-y-1.5">
-                          <Label htmlFor="run-steps">Max steps (1–12)</Label>
+                          <Label htmlFor="run-steps">Max steps (1–24)</Label>
                           <Input
                             id="run-steps"
                             type="number"
                             min={1}
-                            max={12}
+                            max={24}
                             value={runSteps}
                             onChange={(e) => setRunSteps(e.target.value)}
                             required
@@ -700,7 +701,7 @@ export default function ChallengesPage() {
             </div>
             {!editing ? (
               <div className="space-y-1.5">
-                <Label htmlFor="ch-files">Attachments (optional, up to 20 × 1 MB)</Label>
+                <Label htmlFor="ch-files">Attachments (optional, up to 30 × 8 MB)</Label>
                 <Input id="ch-files" type="file" multiple onChange={onPickFiles} />
                 {pendingFiles.length > 0 ? (
                   <div className="flex flex-wrap gap-1.5 pt-1">

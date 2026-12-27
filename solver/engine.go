@@ -7,9 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -21,6 +18,8 @@ import (
 	"github.com/Eliahhango/Flagstone/logbuf"
 	"github.com/Eliahhango/Flagstone/provider"
 )
+
+const MaxStepsLimit = 24
 
 var (
 	ErrRunNotActive = errors.New("solver run is not active")
@@ -43,8 +42,11 @@ func New(store *db.DB, manager *provider.Manager, workspaceRoot string, defaultM
 	if defaultMaxSteps <= 0 {
 		defaultMaxSteps = 6
 	}
+	if defaultMaxSteps > MaxStepsLimit {
+		defaultMaxSteps = MaxStepsLimit
+	}
 	if maxTokens <= 0 {
-		maxTokens = 4000
+		maxTokens = 120000
 	}
 	return &Service{
 		store:           store,
@@ -59,7 +61,7 @@ func New(store *db.DB, manager *provider.Manager, workspaceRoot string, defaultM
 func (s *Service) DefaultMaxSteps() int { return s.defaultMaxSteps }
 
 func (s *Service) SetDefaultMaxSteps(n int) {
-	if n >= 1 && n <= 12 {
+	if n >= 1 && n <= MaxStepsLimit {
 		s.defaultMaxSteps = n
 	}
 }
@@ -369,8 +371,8 @@ func (s *Service) StartRun(ctx context.Context, actor string, challengeID int64,
 	if maxSteps <= 0 {
 		maxSteps = s.defaultMaxSteps
 	}
-	if maxSteps > 12 {
-		maxSteps = 12
+	if maxSteps > MaxStepsLimit {
+		maxSteps = MaxStepsLimit
 	}
 	if maxSteps < 1 {
 		maxSteps = 1
@@ -511,7 +513,8 @@ func (s *Service) DecideApproval(ctx context.Context, actor string, approvalID i
 		return approval, errors.New("run is no longer awaiting approval")
 	}
 	var pending plan
-	if err := json.Unmarshal([]byte(run.PendingAction), &pending); err != nil || pending.Action != "http_probe" {
+	if err := json.Unmarshal([]byte(run.PendingAction), &pending); err != nil ||
+		(pending.Action != "http_probe" && pending.Action != "tcp_probe") {
 		now := time.Now()
 		run.Status = "failed"
 		run.Error = "approved action payload was invalid"
@@ -521,14 +524,19 @@ func (s *Service) DecideApproval(ctx context.Context, actor string, approvalID i
 		return approval, nil
 	}
 	start := time.Now()
-	out, err := executeHTTPProbe(ctx, pending.URL)
+	var out string
+	if pending.Action == "tcp_probe" {
+		out, err = executeTCPProbe(ctx, pending)
+	} else {
+		out, err = executeHTTPProbe(ctx, pending)
+	}
 	step := db.SolverStep{
-		RunID: run.ID, StepNumber: run.StepsUsed, Kind: "http_probe", Action: "http_probe",
-		Input: pending.URL, Output: truncateText(out, MaxOutputBytes), DurationMS: int(time.Since(start).Milliseconds()),
+		RunID: run.ID, StepNumber: run.StepsUsed, Kind: pending.Action, Action: pending.Action,
+		Input: planInput(pending), Output: truncateText(out, MaxOutputBytes), DurationMS: int(time.Since(start).Milliseconds()),
 	}
 	if err != nil {
 		step.Error = err.Error()
-		step.Output = "http_probe failed: " + err.Error()
+		step.Output = pending.Action + " failed: " + err.Error()
 	}
 	_, _ = s.store.AddSolverStep(ctx, step)
 	run.Status = "running"
@@ -621,7 +629,7 @@ func (s *Service) runLoop(ctx context.Context, runID int64) {
 		files, _ := listWorkspaceFiles(dir)
 		steps, _ := s.store.ListSolverSteps(ctx, current.ID)
 		prompt := buildPrompt(ch, current, files, steps)
-		res, perr := client.Complete(ctx, prompt, 1200)
+		res, perr := client.Complete(ctx, prompt, 1600)
 		if perr != nil {
 			if ctx.Err() != nil || errors.Is(perr, context.Canceled) {
 				return
@@ -711,10 +719,28 @@ func planInput(p plan) string {
 		return string(b)
 	}
 	if p.Action == "http_probe" {
-		return p.URL
+		b, _ := json.Marshal(map[string]any{
+			"method": p.Method, "url": p.URL, "headers": p.Headers,
+			"body_bytes": len(p.Body), "body_preview": truncateText(p.Body, 300),
+		})
+		return string(b)
+	}
+	if p.Action == "tcp_probe" {
+		b, _ := json.Marshal(map[string]any{
+			"host": p.Host, "port": p.Port, "data_bytes": len(p.Data), "data_preview": truncateText(p.Data, 300),
+		})
+		return string(b)
 	}
 	if p.Action == "run_python" {
 		b, _ := json.Marshal(map[string]any{"path": p.Path, "args": p.Args, "timeout_seconds": p.TimeoutSeconds})
+		return string(b)
+	}
+	if p.Action == "run_command" {
+		b, _ := json.Marshal(map[string]any{"command": p.Command, "timeout_seconds": p.TimeoutSeconds})
+		return string(b)
+	}
+	if p.Action == "search_files" {
+		b, _ := json.Marshal(map[string]any{"query": p.Query, "path": p.Path})
 		return string(b)
 	}
 	if p.Path != "" {
@@ -758,6 +784,12 @@ func (s *Service) executeAction(ctx context.Context, ch db.Challenge, run db.Sol
 			return actionOutcome{kind: "write_file", output: "write failed", errText: err.Error()}
 		}
 		return actionOutcome{kind: "write_file", output: fmt.Sprintf("wrote %d bytes to %s", n, p.Path)}
+	case "search_files":
+		out, err := searchWorkspace(dir, p.Query, p.Path)
+		if err != nil {
+			return actionOutcome{kind: "search_files", output: "search failed", errText: err.Error()}
+		}
+		return actionOutcome{kind: "search_files", output: out}
 	case "run_python":
 		timeout := time.Duration(p.TimeoutSeconds) * time.Second
 		out, code, err := runPython(ctx, dir, p.Path, p.Args, timeout)
@@ -769,12 +801,29 @@ func (s *Service) executeAction(ctx context.Context, ch db.Challenge, run db.Sol
 			body = "(no output)"
 		}
 		return actionOutcome{kind: "run_python", output: fmt.Sprintf("exit_code=%d\n%s", code, body)}
+	case "run_command":
+		timeout := time.Duration(p.TimeoutSeconds) * time.Second
+		out, code, err := runCommand(ctx, dir, p.Command, timeout)
+		if err != nil {
+			return actionOutcome{kind: "run_command", output: truncateText(out, MaxOutputBytes), errText: err.Error()}
+		}
+		body := strings.TrimSpace(out)
+		if body == "" {
+			body = "(no output)"
+		}
+		return actionOutcome{kind: "run_command", output: fmt.Sprintf("exit_code=%d\n%s", code, body)}
 	case "http_probe":
 		if _, err := validateProbeURL(p.URL); err != nil {
 			return actionOutcome{kind: "http_probe", output: "invalid URL", errText: err.Error()}
 		}
+		method, headers, body, err := normalizeHTTPProbe(p.Method, p.Headers, p.Body)
+		if err != nil {
+			return actionOutcome{kind: "http_probe", output: "invalid HTTP probe", errText: err.Error()}
+		}
+		p.Method, p.Headers, p.Body = method, headers, body
 		payload := db.MarshalRunPayload(map[string]any{
-			"url": p.URL, "method": "GET", "thought": p.Thought, "run_id": run.ID,
+			"url": p.URL, "method": p.Method, "headers": p.Headers, "body": p.Body,
+			"thought": p.Thought, "run_id": run.ID,
 		})
 		approval, err := s.store.CreateRunApproval(ctx, ch.ID, run.ID, "network_probe", payload)
 		if err != nil {
@@ -782,10 +831,32 @@ func (s *Service) executeAction(ctx context.Context, ch db.Challenge, run db.Sol
 		}
 		pending, _ := json.Marshal(p)
 		s.audit(ctx, "solver", "approval.request", ch.ID, fmt.Sprintf("approval:%d", approval.ID), map[string]any{
-			"approval_id": approval.ID, "run_id": run.ID, "url": p.URL,
+			"approval_id": approval.ID, "run_id": run.ID, "url": p.URL, "method": p.Method,
 		})
 		return actionOutcome{
-			kind: "approval", output: fmt.Sprintf("awaiting human approval #%d for GET %s", approval.ID, p.URL),
+			kind: "approval", output: fmt.Sprintf("awaiting human approval #%d for %s %s", approval.ID, p.Method, p.URL),
+			approval: &approval, pendingAction: string(pending),
+		}
+	case "tcp_probe":
+		host, port, data, err := normalizeTCPProbe(p.Host, p.Port, p.Data)
+		if err != nil {
+			return actionOutcome{kind: "tcp_probe", output: "invalid TCP probe", errText: err.Error()}
+		}
+		p.Host, p.Port, p.Data = host, port, data
+		payload := db.MarshalRunPayload(map[string]any{
+			"host": p.Host, "port": p.Port, "data": p.Data,
+			"thought": p.Thought, "run_id": run.ID,
+		})
+		approval, err := s.store.CreateRunApproval(ctx, ch.ID, run.ID, "tcp_probe", payload)
+		if err != nil {
+			return actionOutcome{kind: "tcp_probe", output: "could not create approval", errText: err.Error()}
+		}
+		pending, _ := json.Marshal(p)
+		s.audit(ctx, "solver", "approval.request", ch.ID, fmt.Sprintf("approval:%d", approval.ID), map[string]any{
+			"approval_id": approval.ID, "run_id": run.ID, "host": p.Host, "port": p.Port,
+		})
+		return actionOutcome{
+			kind: "approval", output: fmt.Sprintf("awaiting human approval #%d for TCP %s:%d", approval.ID, p.Host, p.Port),
 			approval: &approval, pendingAction: string(pending),
 		}
 	case "submit":
@@ -913,65 +984,4 @@ func indent(s, prefix string) string {
 		lines[i] = prefix + lines[i]
 	}
 	return strings.Join(lines, "\n")
-}
-
-func validateProbeURL(raw string) (*url.URL, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil, errors.New("url is required")
-	}
-	if len(raw) > 2048 {
-		return nil, errors.New("url exceeds 2048 characters")
-	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, errors.New("url must be a valid http:// or https:// URL")
-	}
-	if u.User != nil {
-		return nil, errors.New("url must not contain embedded credentials")
-	}
-	return u, nil
-}
-
-func executeHTTPProbe(ctx context.Context, rawURL string) (string, error) {
-	u, err := validateProbeURL(rawURL)
-	if err != nil {
-		return "", err
-	}
-	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 3 {
-				return errors.New("too many redirects")
-			}
-			_, verr := validateProbeURL(req.URL.String())
-			return verr
-		},
-	}
-	req, err := http.NewRequestWithContext(pctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("User-Agent", "Flagstone-CTF/1.0")
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	if err != nil {
-		return "", err
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "HTTP %d %s\n", resp.StatusCode, resp.Status)
-	for _, h := range []string{"Content-Type", "Location", "Server"} {
-		if v := resp.Header.Get(h); v != "" {
-			fmt.Fprintf(&b, "%s: %s\n", h, v)
-		}
-	}
-	b.WriteString("\n")
-	b.Write(body)
-	return b.String(), nil
 }

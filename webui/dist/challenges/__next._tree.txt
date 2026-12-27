@@ -1,8 +1,8 @@
 :HL["/_next/static/media/0b78ff376f6b9734-s.p.woff2","font",{"crossOrigin":"","type":"font/woff2"}]
 :HL["/_next/static/media/723e11e5093b8e80-s.p.woff2","font",{"crossOrigin":"","type":"font/woff2"}]
 :HL["/_next/static/css/0aad702edab6376e.css","style"]
-:HL["/_next/static/css/726d8b13f90532d3.css","style"]
+:HL["/_next/static/css/a4cdb56c3d5645d8.css","style"]
 3:[["children",{"s":"__PAGE__","h":160}]]
 2:[["children",{"s":"challenges","h":96,"c":"$Q3"}]]
 1:[["children",{"s":"(main)","h":96,"c":"$Q2"}]]
-0:{"b":"lxllCPmjsvdJlC21HQNsy","t":{"t":{"s":"","h":80,"c":"$Q1"}}}
+0:{"b":"Dj0B3M95OhwhajPULnztl","t":{"t":{"s":"","h":80,"c":"$Q1"}}}

@@ -154,6 +154,7 @@ export interface DashboardData {
 
 export interface Settings {
   default_max_steps: number;
+  max_steps_limit?: number;
   workspace_root: string;
   listen_addr: string;
   max_body_bytes: number;

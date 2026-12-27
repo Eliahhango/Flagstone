@@ -86,13 +86,13 @@ func Load() (Config, error) {
 		cfg.MaxSteps = 20
 	}
 	if cfg.MaxBodyBytes <= 0 {
-		cfg.MaxBodyBytes = 1 << 20
+		cfg.MaxBodyBytes = 4 << 20
 	}
 	if cfg.MaxCalls <= 0 {
-		cfg.MaxCalls = 4
+		cfg.MaxCalls = 40
 	}
 	if cfg.MaxTokens <= 0 {
-		cfg.MaxTokens = 8000
+		cfg.MaxTokens = 120000
 	}
 	var absErr error
 	if cfg.WorkspaceRoot, absErr = filepath.Abs(cfg.WorkspaceRoot); absErr != nil {

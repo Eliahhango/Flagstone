@@ -145,18 +145,18 @@ export default function SettingsPage() {
               <CardContent>
                 <form onSubmit={saveSettings} className="space-y-4">
                   <div className="space-y-1.5">
-                    <Label htmlFor="max-steps">Default max steps (1–12)</Label>
+                    <Label htmlFor="max-steps">Default max steps (1–24)</Label>
                     <Input
                       id="max-steps"
                       type="number"
                       min={1}
-                      max={12}
+                      max={24}
                       value={maxSteps}
                       onChange={(e) => setMaxSteps(e.target.value)}
                       required
                     />
                     <p className="text-muted-foreground text-xs">
-                      Stored as solver.max_steps. Existing runs keep their recorded step budget. Hard cap per run is 12
+                      Stored as solver.max_steps. Existing runs keep their recorded step budget. Hard cap per run is 24
                       steps.
                     </p>
                   </div>

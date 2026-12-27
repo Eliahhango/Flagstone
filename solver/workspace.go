@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -20,9 +21,9 @@ import (
 
 const (
 	MaxFileBytes    = 512 << 10
-	MaxOutputBytes  = 96 << 10
-	MaxAttachments  = 20
-	MaxAttachmentSz = 1 << 20
+	MaxOutputBytes  = 128 << 10
+	MaxAttachments  = 30
+	MaxAttachmentSz = 8 << 20
 )
 
 func cleanRelPath(rel string) (string, error) {
@@ -234,7 +235,7 @@ func runPython(ctx context.Context, dir, script string, args []string, timeout t
 	}
 	argv = append(argv, cleanArgs...)
 	cmd := exec.CommandContext(runCtx, bwrap, argv...)
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + dir, "PYTHONIOENCODING=utf-8", "PYTHONDONTWRITEBYTECODE=1"}
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + dir, "TMPDIR=" + dir, "PYTHONIOENCODING=utf-8", "PYTHONDONTWRITEBYTECODE=1"}
 	out := &limitedBuffer{max: MaxOutputBytes}
 	cmd.Stdout = out
 	cmd.Stderr = out
@@ -252,6 +253,177 @@ func runPython(ctx context.Context, dir, script string, args []string, timeout t
 		return out.String(), -1, runErr
 	}
 	return out.String(), exitCode, nil
+}
+
+// runCommand executes a bounded shell command inside the bubblewrap sandbox
+// with all mounts read-only except the challenge workspace (plus a temporary
+// /tmp) and no network namespace.
+func runCommand(ctx context.Context, dir, command string, timeout time.Duration) (string, int, error) {
+	command = strings.TrimSpace(command)
+	if command == "" {
+		return "", 0, errors.New("command is required")
+	}
+	if len(command) > 4000 || strings.ContainsRune(command, 0) {
+		return "", 0, errors.New("command is too long or invalid")
+	}
+	bwrap, err := exec.LookPath("bwrap")
+	if err != nil {
+		return "", 0, errors.New("bubblewrap (bwrap) is required for sandboxed command execution")
+	}
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		return "", 0, errors.New("sh is not installed")
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	argv := []string{
+		"--ro-bind", "/", "/",
+		"--bind", dir, dir,
+		"--dev", "/dev",
+		"--proc", "/proc",
+		"--unshare-all",
+		"--die-with-parent",
+		"--new-session",
+		"--setenv", "PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"--setenv", "HOME", dir,
+		"--setenv", "TMPDIR", dir,
+		"--setenv", "PYTHONIOENCODING", "utf-8",
+		"--setenv", "PYTHONDONTWRITEBYTECODE", "1",
+		"--chdir", dir,
+		sh, "-lc", command,
+	}
+	cmd := exec.CommandContext(runCtx, bwrap, argv...)
+	cmd.Env = []string{}
+	out := &limitedBuffer{max: MaxOutputBytes}
+	cmd.Stdout = out
+	cmd.Stderr = out
+	runErr := cmd.Run()
+	exitCode := 0
+	if runErr != nil {
+		if runCtx.Err() == context.DeadlineExceeded {
+			return out.String(), -1, fmt.Errorf("command timed out after %s", timeout)
+		}
+		var ee *exec.ExitError
+		if errors.As(runErr, &ee) {
+			exitCode = ee.ExitCode()
+			return out.String(), exitCode, nil
+		}
+		return out.String(), -1, runErr
+	}
+	return out.String(), exitCode, nil
+}
+
+// searchWorkspace runs a regular expression across UTF-8 text files in the
+// workspace or an optional confined subdirectory/file.
+func searchWorkspace(dir, query, subpath string) (string, error) {
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return "", errors.New("query is required")
+	}
+	if len(query) > 300 {
+		return "", errors.New("query exceeds 300 characters")
+	}
+	rg, err := regexp.Compile(query)
+	if err != nil {
+		return "", fmt.Errorf("query is not a valid regex: %w", err)
+	}
+	root, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	subpath = strings.TrimSpace(subpath)
+	var walkRoot string
+	if subpath == "" || subpath == "." {
+		walkRoot = root
+	} else {
+		clean, err := cleanRelPath(subpath)
+		if err != nil {
+			return "", err
+		}
+		abs, err := security.SafeJoin(root, clean)
+		if err != nil {
+			return "", err
+		}
+		info, err := os.Lstat(abs)
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", errors.New("symlinks are not allowed")
+		}
+		walkRoot = abs
+	}
+	type hit struct {
+		rel, line string
+		num       int
+	}
+	hits := []hit{}
+	scanned := 0
+	truncated := false
+	err = filepath.WalkDir(walkRoot, func(path string, d os.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		info, ierr := d.Info()
+		if ierr != nil || info.Size() > MaxFileBytes {
+			return nil
+		}
+		rel, rerr := filepath.Rel(root, path)
+		if rerr != nil || strings.HasPrefix(rel, "..") {
+			return nil
+		}
+		rel = filepath.ToSlash(rel)
+		data, rerr := os.ReadFile(path)
+		if rerr != nil || !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
+			return nil
+		}
+		scanned++
+		for i, line := range strings.Split(string(data), "\n") {
+			if !rg.MatchString(line) {
+				continue
+			}
+			trimmed := strings.TrimSpace(line)
+			if len(trimmed) > 300 {
+				trimmed = trimmed[:300] + "…"
+			}
+			hits = append(hits, hit{rel: rel, num: i + 1, line: trimmed})
+			if len(hits) >= 200 {
+				truncated = true
+				return filepath.SkipAll
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	if len(hits) == 0 {
+		return fmt.Sprintf("no matches for /%s/ across %d text file(s)", query, scanned), nil
+	}
+	var b strings.Builder
+	for _, h := range hits {
+		fmt.Fprintf(&b, "%s:%d: %s\n", h.rel, h.num, h.line)
+		if b.Len() >= 40000 {
+			truncated = true
+			break
+		}
+	}
+	if truncated {
+		b.WriteString("[results truncated]\n")
+	}
+	return b.String(), nil
 }
 
 func safeJoin(root, rel string) (string, error) {
