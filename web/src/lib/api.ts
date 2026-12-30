@@ -40,6 +40,7 @@ export interface Platform {
   auto_solve: boolean;
   auto_submit: boolean;
   flag_regex: string;
+  config?: Record<string, unknown> | null;
   last_sync_at?: string;
   created_at: string;
   updated_at: string;
@@ -87,7 +88,74 @@ export interface PlatformInput {
   auto_solve: boolean;
   auto_submit: boolean;
   flag_regex: string;
+  config?: Record<string, unknown>;
   reconnect?: boolean;
+}
+
+export interface Finding {
+  id: number;
+  title: string;
+  challenge_id?: number | null;
+  run_id?: number | null;
+  platform_id?: number | null;
+  category: string;
+  severity: string;
+  status: string;
+  summary: string;
+  vulnerability: string;
+  impact: string;
+  reproduction: string;
+  remediation: string;
+  evidence: string;
+  poc_path: string;
+  poc_content: string;
+  flag_candidate: string;
+  writeup_path: string;
+  auto_generated: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FindingInput {
+  title: string;
+  challenge_id?: number | null;
+  run_id?: number | null;
+  platform_id?: number | null;
+  category?: string;
+  severity?: string;
+  status?: string;
+  summary?: string;
+  vulnerability?: string;
+  impact?: string;
+  reproduction?: string;
+  remediation?: string;
+  evidence?: string;
+  poc_path?: string;
+  poc_content?: string;
+  flag_candidate?: string;
+  writeup_path?: string;
+}
+
+export interface PlatformCampaign {
+  id: number;
+  platform_id: number;
+  status: string;
+  max_steps: number;
+  max_attempts: number;
+  total: number;
+  solved: number;
+  failed: number;
+  skipped: number;
+  current_remote_id: string;
+  current_title: string;
+  current_challenge_id?: number | null;
+  current_run_id?: number | null;
+  error: string;
+  summary: string;
+  started_at?: string;
+  finished_at?: string;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface Attachment {
@@ -179,6 +247,17 @@ export interface RunApproval {
   decided_at?: string;
 }
 
+export interface SkillInfo {
+  name: string;
+  file: string;
+  bytes: number;
+  updated_at: string;
+}
+
+export interface SkillDetail extends SkillInfo {
+  content: string;
+}
+
 export interface AuditEntry {
   id: number;
   ts: string;
@@ -241,6 +320,7 @@ export interface DashboardData {
 export interface Settings {
   default_max_steps: number;
   max_steps_limit?: number;
+  solve_batch_limit?: number;
   workspace_root: string;
   listen_addr: string;
   max_body_bytes: number;
@@ -481,6 +561,14 @@ export const api = {
       body: jsonBody({ approve, note }),
     }),
 
+  listSkills: () => request<{ skills: SkillInfo[]; skills_dir: string }>("/skills"),
+  getSkill: (name: string) => request<{ skill: SkillDetail }>(`/skills/${encodeURIComponent(name)}`),
+  saveSkill: (name: string, content: string) =>
+    request<{ skill: SkillDetail }>(`/skills/${encodeURIComponent(name)}`, {
+      method: "PUT",
+      body: jsonBody({ content }),
+    }),
+
   listAudit: (limit = 200) => request<{ entries: AuditEntry[] }>(`/audit-log?limit=${limit}`),
 
   listLogs: (limit = 500) => request<{ lines: LogLine[]; latest_seq: number }>(`/logs?limit=${limit}`),
@@ -488,7 +576,7 @@ export const api = {
     request<{ items: LogLine[]; has_more: boolean }>(`/logs/history?before=${before}&limit=${limit}`),
 
   getSettings: () => request<Settings>("/settings"),
-  updateSettings: (input: { default_max_steps?: number }) =>
+  updateSettings: (input: { default_max_steps?: number; solve_batch_limit?: number }) =>
     request<Settings>("/settings", { method: "PUT", body: jsonBody(input) }),
   changePassword: (current_password: string, new_password: string) =>
     request<{ ok: boolean }>("/settings/password", {
@@ -559,6 +647,34 @@ export const api = {
       `/platforms/${id}/solve-batch`,
       { method: "POST", body: jsonBody(input) },
     ),
+
+  listCampaigns: (platformId: number) =>
+    request<{ campaigns: PlatformCampaign[] }>(`/platforms/${platformId}/campaigns`),
+  startCampaign: (platformId: number, input: { max_steps?: number; max_attempts?: number }) =>
+    request<{ campaign: PlatformCampaign }>(`/platforms/${platformId}/campaigns`, {
+      method: "POST",
+      body: jsonBody(input),
+    }),
+  getCampaign: (id: number) =>
+    request<{ campaign: PlatformCampaign; current_run?: SolverRun }>(`/campaigns/${id}`),
+  cancelCampaign: (id: number) =>
+    request<{ campaign: PlatformCampaign }>(`/campaigns/${id}/cancel`, { method: "POST", body: jsonBody({}) }),
+
+  listFindings: (params?: { status?: string; severity?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.status) qs.set("status", params.status);
+    if (params?.severity) qs.set("severity", params.severity);
+    if (params?.limit) qs.set("limit", String(params.limit));
+    const q = qs.toString();
+    return request<{ findings: Finding[] }>(`/findings${q ? `?${q}` : ""}`);
+  },
+  getFinding: (id: number) => request<{ finding: Finding }>(`/findings/${id}`),
+  createFinding: (input: FindingInput) =>
+    request<{ finding: Finding }>("/findings", { method: "POST", body: jsonBody(input) }),
+  updateFinding: (id: number, input: Partial<FindingInput>) =>
+    request<{ finding: Finding }>(`/findings/${id}`, { method: "PUT", body: jsonBody(input) }),
+  deleteFinding: (id: number) =>
+    request<{ ok: boolean }>(`/findings/${id}`, { method: "DELETE" }),
 };
 
 export function notifyRefresh() {

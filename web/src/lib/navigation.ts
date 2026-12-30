@@ -1,7 +1,9 @@
 import {
+  BookOpen,
   Brain,
   ClipboardList,
   Crosshair,
+  FileText,
   Flag,
   Globe,
   LayoutDashboard,
@@ -32,6 +34,8 @@ export const sidebarItems: NavGroup[] = [
       { id: "dashboard", title: "Dashboard", url: "/dashboard", icon: LayoutDashboard },
       { id: "challenges", title: "Challenges", url: "/challenges", icon: Flag },
       { id: "platforms", title: "Platforms", url: "/platforms", icon: Globe },
+      { id: "findings", title: "Findings", url: "/findings", icon: FileText },
+      { id: "skills", title: "Skills", url: "/skills", icon: BookOpen },
       { id: "solver", title: "Solver runs", url: "/solver", icon: Terminal },
       { id: "approvals", title: "Approvals", url: "/approvals", icon: ClipboardList },
     ],

@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -26,6 +29,7 @@ const (
 	MaxActionTimeoutSeconds = 600
 	defaultCompletionTokens = 4000
 	maxPlanParseRetries     = 2
+	maxPlanTransportRetries = 1
 )
 
 var (
@@ -33,6 +37,8 @@ var (
 	ErrRunNotResumable = errors.New("solver run is not resumable")
 	errPlanUnparseable = errors.New("model reply could not be parsed as a valid action after retries")
 	defaultFlagRe      = regexp.MustCompile(`^[A-Za-z0-9_]+\{[^{}\r\n]{1,300}\}$`)
+	// planTransportRetryBackoff is a variable so tests can shorten the wait.
+	planTransportRetryBackoff = time.Second
 )
 
 // FlagVerifier checks a candidate flag against an external platform (for
@@ -55,9 +61,18 @@ type Service struct {
 	skillsDir        string
 	verifier         FlagVerifier
 
+	sandboxMu    sync.RWMutex
+	baseDir      string
+	jwtKeyPath   string
+	configPath   string
+	dbPaths      []string
+	egressMode   string
+	promptBudget int
+
 	mu       sync.Mutex
 	cancels  map[int64]context.CancelFunc
 	services map[int64]*runningService
+	proxies  map[int64]*egressProxy
 }
 
 // SetFlagVerifier installs the optional platform verifier used on submit.
@@ -84,6 +99,8 @@ func New(store *db.DB, manager *provider.Manager, workspaceRoot string, defaultM
 		resumeStepDelta:  MaxStepsLimit / 2,
 		cancels:          map[int64]context.CancelFunc{},
 		services:         map[int64]*runningService{},
+		proxies:          map[int64]*egressProxy{},
+		egressMode:       egressModeServiceOnly,
 	}
 }
 
@@ -125,6 +142,15 @@ func (s *Service) SetResumeStepDelta(n int) {
 func (s *Service) SetSkillsDir(dir string) {
 	s.skillsDir = strings.TrimSpace(dir)
 }
+
+func (s *Service) SetPromptBudget(chars int) {
+	if chars < 0 {
+		chars = 0
+	}
+	s.promptBudget = chars
+}
+
+func (s *Service) PromptBudget() int { return s.promptBudget }
 
 // Attachment is a text or base64-encoded file uploaded with a challenge.
 type Attachment struct {
@@ -235,6 +261,9 @@ func validateChallengeInput(in ChallengeInput, hasExisting bool) (db.Challenge, 
 }
 
 func (s *Service) audit(ctx context.Context, actor, action string, challengeID int64, target string, detail any) {
+	if s.store == nil {
+		return
+	}
 	var ptr *int64
 	if challengeID > 0 {
 		ptr = &challengeID
@@ -741,16 +770,20 @@ func (s *Service) DecideApproval(ctx context.Context, actor string, approvalID i
 	// ending, so an approved action still finishes and is persisted honestly.
 	execCtx := context.WithoutCancel(ctx)
 	start := time.Now()
+	sessionDir, _ := s.challengeDir(run.ChallengeID)
 	var out string
 	switch pending.Action {
 	case "tcp_probe":
 		out, err = executeTCPProbe(execCtx, pending)
 	case "http_session":
-		out, err = executeHTTPSession(execCtx, pending)
+		out, err = executeHTTPSession(execCtx, pending, run.ApprovedScope, sessionDir)
+		if err == nil {
+			s.auditSessionPersist(execCtx, run, sessionDir)
+		}
 	case "tcp_session":
 		out, err = executeTCPSession(execCtx, pending)
 	default:
-		out, err = executeHTTPProbe(execCtx, pending)
+		out, err = executeHTTPProbe(execCtx, pending, run.ApprovedScope)
 	}
 	step := db.SolverStep{
 		RunID: run.ID, StepNumber: run.StepsUsed, Kind: pending.Action, Action: pending.Action,
@@ -813,6 +846,22 @@ func (s *Service) runLoop(ctx context.Context, runID int64) {
 		return
 	}
 	defer s.stopChallengeService(run.ID)
+	if proxy, perr := s.StartRunEgressProxy(run.ID, run.ApprovedScope); perr != nil {
+		s.audit(ctx, "solver", "solver.egress.proxy.failed", startCh.ID, startCh.Title, map[string]any{"run_id": run.ID, "error": perr.Error()})
+		s.failRun(ctx, run.ID, "egress proxy failed to start: "+perr.Error())
+		return
+	} else if proxy != nil {
+		s.audit(ctx, "solver", "solver.egress.proxy.start", startCh.ID, startCh.Title, map[string]any{
+			"run_id": run.ID, "addr": proxy.Addr(), "mode": s.EgressMode(), "scope": scopeStrings(run.ApprovedScope),
+		})
+		logbuf.Infof("solver", "run #%d egress proxy listening on %s (mode=%s)", run.ID, proxy.Addr(), s.EgressMode())
+		defer func() {
+			s.StopRunEgressProxy(run.ID)
+			s.audit(context.Background(), "solver", "solver.egress.proxy.stop", startCh.ID, startCh.Title, map[string]any{
+				"run_id": run.ID, "addr": proxy.Addr(),
+			})
+		}()
+	}
 	// Each step may use up to 1 initial model call + 2 parse-retry calls.
 	client, ok := s.manager.CloneForRun((run.MaxSteps+1)*3, s.maxTokens)
 	if !ok {
@@ -862,7 +911,7 @@ func (s *Service) runLoop(ctx context.Context, runID int64) {
 		}
 		files, _ := listWorkspaceFiles(dir)
 		steps, _ := s.store.ListSolverSteps(ctx, current.ID)
-		prompt := buildPrompt(ch, current, files, steps, dir, s.loadPlaybook(ch)) + s.servicePromptSection(current.ID)
+		prompt := buildPromptWithBudget(ch, current, files, steps, dir, s.loadPlaybookIndex(ch), s.promptBudget) + s.servicePromptSection(current.ID)
 		completionTokens := s.completionTokens
 		if completionTokens == defaultCompletionTokens {
 			if profileMax := s.manager.MaxOutputTokens(); profileMax > 0 {
@@ -963,28 +1012,83 @@ type planRequestResult struct {
 	Attempts int
 }
 
-// requestValidPlan calls the model and parses its reply. Invalid JSON is
-// retried up to maxPlanParseRetries times with the parse error appended to the
-// prompt. Every raw reply is logged in full to logbuf for diagnosis.
-func requestValidPlan(ctx context.Context, client *provider.Client, basePrompt string, maxTokens int, logPrefix string) (planRequestResult, error) {
-	var result planRequestResult
-	prompt := basePrompt
-	for attempt := 0; attempt <= maxPlanParseRetries; attempt++ {
+// planTransportRetryable reports whether a Complete error is a transient
+// transport failure that is safe to retry once. Context cancellation and
+// provider configuration/budget errors are never retried.
+func planTransportRetryable(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, provider.ErrNotConfigured) || errors.Is(err, provider.ErrBudgetExceeded) {
+		return false
+	}
+	var uerr *url.Error
+	if errors.As(err, &uerr) {
+		if errors.Is(uerr.Err, context.Canceled) || errors.Is(uerr.Err, context.DeadlineExceeded) {
+			return false
+		}
+		return true
+	}
+	var nerr net.Error
+	if errors.As(err, &nerr) {
+		return true
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+// completePlanWithTransportRetry calls the model and retries one time on a
+// transient transport error after planTransportRetryBackoff.
+func completePlanWithTransportRetry(ctx context.Context, client *provider.Client, prompt string, maxTokens int, logPrefix string, result *planRequestResult) (string, error) {
+	var lastErr error
+	for attempt := 0; attempt <= maxPlanTransportRetries; attempt++ {
+		if attempt > 0 {
+			logbuf.Warnf("solver", "%s transport error: %v; retrying once after %s", logPrefix, lastErr, planTransportRetryBackoff)
+			timer := time.NewTimer(planTransportRetryBackoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return "", ctx.Err()
+			case <-timer.C:
+			}
+		}
 		res, err := client.Complete(ctx, prompt, maxTokens)
 		result.Attempts++
 		result.Tokens += res.TotalTokens
 		result.Raw = res.Content
+		if err == nil {
+			return res.Content, nil
+		}
+		lastErr = err
+		if attempt >= maxPlanTransportRetries || !planTransportRetryable(ctx, err) {
+			return "", err
+		}
+	}
+	return "", lastErr
+}
+
+// requestValidPlan calls the model and parses its reply. Transient transport
+// errors are retried once; invalid JSON is retried up to maxPlanParseRetries
+// times with the parse error appended to the prompt. Every raw reply is logged
+// in full to logbuf for diagnosis.
+func requestValidPlan(ctx context.Context, client *provider.Client, basePrompt string, maxTokens int, logPrefix string) (planRequestResult, error) {
+	var result planRequestResult
+	prompt := basePrompt
+	for attempt := 0; attempt <= maxPlanParseRetries; attempt++ {
+		content, err := completePlanWithTransportRetry(ctx, client, prompt, maxTokens, logPrefix, &result)
 		if err != nil {
 			return result, err
 		}
-		p, parseErr := parsePlan(res.Content)
+		p, parseErr := parsePlan(content)
 		if parseErr == nil {
 			result.Plan = p
 			result.ParseErr = nil
 			return result, nil
 		}
 		result.ParseErr = parseErr
-		logbuf.Warnf("solver", "%s attempt %d/%d invalid plan: %v; raw reply:\n%s", logPrefix, attempt+1, maxPlanParseRetries+1, parseErr, res.Content)
+		logbuf.Warnf("solver", "%s attempt %d/%d invalid plan: %v; raw reply:\n%s", logPrefix, attempt+1, maxPlanParseRetries+1, parseErr, content)
 		if attempt < maxPlanParseRetries {
 			prompt = basePrompt + "\n\nprevious reply was invalid JSON: " + parseErr.Error() + "\nReply with ONE valid JSON action object matching the allowed shapes, and nothing else.\n"
 		}
@@ -1031,7 +1135,11 @@ func planInput(p plan) string {
 		return string(b)
 	}
 	if p.Action == "http_session" {
-		b, _ := json.Marshal(map[string]any{"method": p.Method, "urls": p.Urls, "url": p.URL, "headers": p.Headers})
+		b, _ := json.Marshal(map[string]any{"method": p.Method, "urls": sessionURLStrings(p), "url": p.URL, "headers": p.Headers})
+		return string(b)
+	}
+	if p.Action == "read_playbook" {
+		b, _ := json.Marshal(map[string]any{"category": p.Category, "offset": p.Offset, "limit": p.Limit})
 		return string(b)
 	}
 	if p.Action == "tcp_session" {
@@ -1100,9 +1208,15 @@ func (s *Service) executeAction(ctx context.Context, ch db.Challenge, run db.Sol
 			notes = "(no notes yet)"
 		}
 		return actionOutcome{kind: "read_notes", output: notes}
+	case "read_playbook":
+		page, err := s.readPlaybookPage(p.Category, p.Offset, p.Limit)
+		if err != nil {
+			return actionOutcome{kind: "read_playbook", output: "read playbook failed", errText: err.Error()}
+		}
+		return actionOutcome{kind: "read_playbook", output: truncateText(page, MaxOutputBytes)}
 	case "run_python":
 		timeout := time.Duration(p.TimeoutSeconds) * time.Second
-		out, code, err := runPython(ctx, dir, p.Path, p.Args, timeout, s.localServiceActive(run.ID))
+		out, code, err := runPythonWithOptions(ctx, dir, p.Path, p.Args, timeout, s.sandboxOptionsForRun(run.ID))
 		if err != nil {
 			return actionOutcome{kind: "run_python", output: truncateText(out, MaxOutputBytes), errText: err.Error()}
 		}
@@ -1113,7 +1227,7 @@ func (s *Service) executeAction(ctx context.Context, ch db.Challenge, run db.Sol
 		return actionOutcome{kind: "run_python", output: fmt.Sprintf("exit_code=%d\n%s", code, body)}
 	case "run_command":
 		timeout := time.Duration(p.TimeoutSeconds) * time.Second
-		out, code, err := runCommand(ctx, dir, p.Command, timeout, s.localServiceActive(run.ID))
+		out, code, err := runCommandWithOptions(ctx, dir, p.Command, timeout, s.sandboxOptionsForRun(run.ID))
 		if err != nil {
 			return actionOutcome{kind: "run_command", output: truncateText(out, MaxOutputBytes), errText: err.Error()}
 		}
@@ -1180,14 +1294,15 @@ func (s *Service) executeAction(ctx context.Context, ch db.Challenge, run db.Sol
 			return actionOutcome{kind: "http_session", output: "invalid HTTP session target", errText: terr.Error()}
 		}
 		if scopeContainsAll(run.ApprovedScope, targets) {
-			out, err := executeHTTPSession(ctx, p)
+			out, err := executeHTTPSession(ctx, p, run.ApprovedScope, dir)
 			if err != nil {
 				return actionOutcome{kind: "http_session", output: truncateText(out, MaxOutputBytes), errText: err.Error()}
 			}
+			s.auditSessionPersist(ctx, run, dir)
 			return actionOutcome{kind: "http_session", output: out}
 		}
 		payload := db.MarshalRunPayload(map[string]any{
-			"method": p.Method, "urls": p.Urls, "headers": p.Headers, "body": p.Body,
+			"method": p.Method, "urls": sessionURLStrings(p), "headers": p.Headers, "body": p.Body,
 			"scope": scopeStrings(targets), "thought": p.Thought, "run_id": run.ID, "outside_scope": true,
 		})
 		approval, err := s.store.CreateRunApproval(ctx, ch.ID, run.ID, "network_session", payload)
@@ -1302,6 +1417,9 @@ func (s *Service) handleSubmit(ctx context.Context, ch db.Challenge, run db.Solv
 	if _, err := writeTextFile(dir, writeupRel, []byte(writeup)); err != nil {
 		return actionOutcome{kind: "submit", output: "could not save writeup", errText: err.Error()}
 	}
+	// Refresh the workspace listing so the report includes the saved writeup.
+	files, _ = listWorkspaceFiles(dir)
+	s.recordAutoFinding(context.WithoutCancel(ctx), ch, run, dir, p, flag, verified, writeupRel, writeup, steps, files)
 	if verified {
 		if summary == "" {
 			if ch.ExpectedFlag == "" {

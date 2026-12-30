@@ -139,6 +139,7 @@ CREATE TABLE IF NOT EXISTS platforms (
     auto_solve boolean NOT NULL DEFAULT false,
     auto_submit boolean NOT NULL DEFAULT false,
     flag_regex text NOT NULL DEFAULT '',
+    config jsonb NOT NULL DEFAULT '{}'::jsonb,
     last_sync_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
@@ -174,3 +175,57 @@ ALTER TABLE challenges ADD COLUMN IF NOT EXISTS source_url text NOT NULL DEFAULT
 ALTER TABLE challenges ADD COLUMN IF NOT EXISTS connection_info text NOT NULL DEFAULT '';
 ALTER TABLE challenges ADD COLUMN IF NOT EXISTS service jsonb NOT NULL DEFAULT '{}'::jsonb;
 ALTER TABLE solver_runs ADD COLUMN IF NOT EXISTS approved_scope jsonb NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE platforms ADD COLUMN IF NOT EXISTS config jsonb NOT NULL DEFAULT '{}'::jsonb;
+
+-- Autonomous platform campaigns: run the solver across unsolved challenges
+-- until each remote challenge is solved or attempts are exhausted.
+CREATE TABLE IF NOT EXISTS platform_campaigns (
+    id bigserial PRIMARY KEY,
+    platform_id bigint NOT NULL REFERENCES platforms(id) ON DELETE CASCADE,
+    status text NOT NULL DEFAULT 'queued',
+    max_steps int NOT NULL DEFAULT 12,
+    max_attempts int NOT NULL DEFAULT 2,
+    total int NOT NULL DEFAULT 0,
+    solved int NOT NULL DEFAULT 0,
+    failed int NOT NULL DEFAULT 0,
+    skipped int NOT NULL DEFAULT 0,
+    current_remote_id text NOT NULL DEFAULT '',
+    current_title text NOT NULL DEFAULT '',
+    current_challenge_id bigint,
+    current_run_id bigint,
+    error text NOT NULL DEFAULT '',
+    summary text NOT NULL DEFAULT '',
+    started_at timestamptz,
+    finished_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_platform_campaigns_platform ON platform_campaigns(platform_id, id DESC);
+
+-- Auto-generated and hand-edited vulnerability/finding reports with PoC and
+-- reproduction details. One finding per solver run by default.
+CREATE TABLE IF NOT EXISTS findings (
+    id bigserial PRIMARY KEY,
+    title text NOT NULL,
+    challenge_id bigint REFERENCES challenges(id) ON DELETE SET NULL,
+    run_id bigint REFERENCES solver_runs(id) ON DELETE SET NULL,
+    platform_id bigint REFERENCES platforms(id) ON DELETE SET NULL,
+    category text NOT NULL DEFAULT 'misc',
+    severity text NOT NULL DEFAULT 'medium',
+    status text NOT NULL DEFAULT 'draft',
+    summary text NOT NULL DEFAULT '',
+    vulnerability text NOT NULL DEFAULT '',
+    impact text NOT NULL DEFAULT '',
+    reproduction text NOT NULL DEFAULT '',
+    remediation text NOT NULL DEFAULT '',
+    evidence text NOT NULL DEFAULT '',
+    poc_path text NOT NULL DEFAULT '',
+    poc_content text NOT NULL DEFAULT '',
+    flag_candidate text NOT NULL DEFAULT '',
+    writeup_path text NOT NULL DEFAULT '',
+    auto_generated boolean NOT NULL DEFAULT true,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_findings_run ON findings(run_id) WHERE run_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_findings_status ON findings(status, severity, id DESC);

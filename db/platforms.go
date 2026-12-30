@@ -4,30 +4,32 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 )
 
 type Platform struct {
-	ID            int64      `json:"id"`
-	Name          string     `json:"name"`
-	Kind          string     `json:"kind"`
-	BaseURL       string     `json:"base_url"`
-	Username      string     `json:"username"`
-	AuthMode      string     `json:"auth_mode"`
-	Credential    string     `json:"-"`
-	Session       string     `json:"-"`
-	HasCredential bool       `json:"has_credential"`
-	HasSession    bool       `json:"has_session"`
-	Status        string     `json:"status"`
-	StatusError   string     `json:"status_error"`
-	AutoSolve     bool       `json:"auto_solve"`
-	AutoSubmit    bool       `json:"auto_submit"`
-	FlagRegex     string     `json:"flag_regex"`
-	LastSyncAt    *time.Time `json:"last_sync_at,omitempty"`
-	CreatedAt     time.Time  `json:"created_at"`
-	UpdatedAt     time.Time  `json:"updated_at"`
+	ID            int64           `json:"id"`
+	Name          string          `json:"name"`
+	Kind          string          `json:"kind"`
+	BaseURL       string          `json:"base_url"`
+	Username      string          `json:"username"`
+	AuthMode      string          `json:"auth_mode"`
+	Credential    string          `json:"-"`
+	Session       string          `json:"-"`
+	HasCredential bool            `json:"has_credential"`
+	HasSession    bool            `json:"has_session"`
+	Status        string          `json:"status"`
+	StatusError   string          `json:"status_error"`
+	AutoSolve     bool            `json:"auto_solve"`
+	AutoSubmit    bool            `json:"auto_submit"`
+	FlagRegex     string          `json:"flag_regex"`
+	Config        json.RawMessage `json:"config,omitempty"`
+	LastSyncAt    *time.Time      `json:"last_sync_at,omitempty"`
+	CreatedAt     time.Time       `json:"created_at"`
+	UpdatedAt     time.Time       `json:"updated_at"`
 }
 
 type PlatformChallenge struct {
@@ -53,23 +55,27 @@ type PlatformFile struct {
 	URL  string `json:"url"`
 }
 
-const platformColumns = `id,name,kind,base_url,username,auth_mode,(credential<>'') AS has_credential,(session<>'') AS has_session,status,status_error,auto_solve,auto_submit,flag_regex,last_sync_at,created_at,updated_at`
-const platformColumnsSecret = `id,name,kind,base_url,username,auth_mode,credential,session,status,status_error,auto_solve,auto_submit,flag_regex,last_sync_at,created_at,updated_at`
+const platformColumns = `id,name,kind,base_url,username,auth_mode,(credential<>'') AS has_credential,(session<>'') AS has_session,status,status_error,auto_solve,auto_submit,flag_regex,config,last_sync_at,created_at,updated_at`
+const platformColumnsSecret = `id,name,kind,base_url,username,auth_mode,credential,session,status,status_error,auto_solve,auto_submit,flag_regex,config,last_sync_at,created_at,updated_at`
 
 func scanPlatform(row pgx.Row, withSecrets bool) (Platform, error) {
 	var p Platform
+	var configRaw []byte
 	var err error
 	if withSecrets {
 		err = row.Scan(&p.ID, &p.Name, &p.Kind, &p.BaseURL, &p.Username, &p.AuthMode, &p.Credential, &p.Session,
-			&p.Status, &p.StatusError, &p.AutoSolve, &p.AutoSubmit, &p.FlagRegex, &p.LastSyncAt, &p.CreatedAt, &p.UpdatedAt)
+			&p.Status, &p.StatusError, &p.AutoSolve, &p.AutoSubmit, &p.FlagRegex, &configRaw, &p.LastSyncAt, &p.CreatedAt, &p.UpdatedAt)
 		p.HasCredential = p.Credential != ""
 		p.HasSession = p.Session != ""
 	} else {
 		err = row.Scan(&p.ID, &p.Name, &p.Kind, &p.BaseURL, &p.Username, &p.AuthMode, &p.HasCredential, &p.HasSession,
-			&p.Status, &p.StatusError, &p.AutoSolve, &p.AutoSubmit, &p.FlagRegex, &p.LastSyncAt, &p.CreatedAt, &p.UpdatedAt)
+			&p.Status, &p.StatusError, &p.AutoSolve, &p.AutoSubmit, &p.FlagRegex, &configRaw, &p.LastSyncAt, &p.CreatedAt, &p.UpdatedAt)
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Platform{}, ErrNotFound
+	}
+	if len(configRaw) > 0 && string(configRaw) != "{}" {
+		p.Config = json.RawMessage(configRaw)
 	}
 	return p, err
 }
@@ -106,11 +112,15 @@ func (d *DB) CreatePlatform(ctx context.Context, p Platform) (Platform, error) {
 	if p.Status == "" {
 		p.Status = "disconnected"
 	}
+	config := string(p.Config)
+	if strings.TrimSpace(config) == "" {
+		config = "{}"
+	}
 	var id int64
-	err := d.Pool.QueryRow(ctx, `INSERT INTO platforms(name,kind,base_url,username,auth_mode,credential,session,status,status_error,auto_solve,auto_submit,flag_regex)
-		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id`,
+	err := d.Pool.QueryRow(ctx, `INSERT INTO platforms(name,kind,base_url,username,auth_mode,credential,session,status,status_error,auto_solve,auto_submit,flag_regex,config)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb) RETURNING id`,
 		p.Name, p.Kind, p.BaseURL, p.Username, p.AuthMode, p.Credential, p.Session, p.Status, p.StatusError,
-		p.AutoSolve, p.AutoSubmit, p.FlagRegex).Scan(&id)
+		p.AutoSolve, p.AutoSubmit, p.FlagRegex, config).Scan(&id)
 	if err != nil {
 		return Platform{}, err
 	}
@@ -118,11 +128,15 @@ func (d *DB) CreatePlatform(ctx context.Context, p Platform) (Platform, error) {
 }
 
 func (d *DB) UpdatePlatform(ctx context.Context, p Platform) error {
+	config := string(p.Config)
+	if strings.TrimSpace(config) == "" {
+		config = "{}"
+	}
 	ct, err := d.Pool.Exec(ctx, `UPDATE platforms SET name=$2,kind=$3,base_url=$4,username=$5,auth_mode=$6,
 		credential=$7,session=$8,status=$9,status_error=$10,auto_solve=$11,auto_submit=$12,flag_regex=$13,
-		last_sync_at=$14,updated_at=now() WHERE id=$1`,
+		config=$14::jsonb,last_sync_at=$15,updated_at=now() WHERE id=$1`,
 		p.ID, p.Name, p.Kind, p.BaseURL, p.Username, p.AuthMode, p.Credential, p.Session, p.Status, p.StatusError,
-		p.AutoSolve, p.AutoSubmit, p.FlagRegex, p.LastSyncAt)
+		p.AutoSolve, p.AutoSubmit, p.FlagRegex, config, p.LastSyncAt)
 	if err != nil {
 		return err
 	}

@@ -1,13 +1,23 @@
 package solver
 
 import (
-	"os"
+	"errors"
+	"fmt"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/Eliahhango/Flagstone/db"
 	"github.com/Eliahhango/Flagstone/logbuf"
+	"github.com/Eliahhango/Flagstone/security"
 )
+
+const (
+	playbookIndexMaxChars = 4000
+	playbookFileMaxBytes  = 2 << 20
+)
+
+var skillCategoryRe = regexp.MustCompile(`^[a-z0-9-]{1,40}$`)
 
 // routeSkillCategory maps a challenge category and attachment signature to one
 // of the flat playbooks under skills/<category>.md.
@@ -94,23 +104,141 @@ func routeSkillCategory(ch db.Challenge) string {
 	return cat
 }
 
-// loadPlaybook reads skills/<category>.md from disk at prompt build time so
-// playbook edits take effect on the next step without a restart.
-func (s *Service) loadPlaybook(ch db.Challenge) string {
-	if strings.TrimSpace(s.skillsDir) == "" {
-		return ""
+// readSkillFile reads skills/<category>.md with a fallback to misc.md. The
+// category is checked against a strict charset and basename to block traversal.
+func (s *Service) readSkillFile(category string) (string, string, error) {
+	dir := strings.TrimSpace(s.skillsDir)
+	if dir == "" {
+		return "", "", errors.New("skills directory is not configured")
 	}
-	cat := routeSkillCategory(ch)
-	path := filepath.Join(s.skillsDir, cat+".md")
-	data, err := os.ReadFile(path)
+	if !skillCategoryRe.MatchString(category) || filepath.Base(category) != category {
+		return "", "", errors.New("playbook category must match ^[a-z0-9-]{1,40}$")
+	}
+	absDir, err := filepath.Abs(dir)
 	if err != nil {
-		if cat != "misc" {
-			if fallback, ferr := os.ReadFile(filepath.Join(s.skillsDir, "misc.md")); ferr == nil {
-				return string(fallback)
-			}
+		return "", "", err
+	}
+	dir = absDir
+	read := func(cat string) ([]byte, error) {
+		return security.ReadFileWithin(dir, cat+".md", playbookFileMaxBytes)
+	}
+	data, err := read(category)
+	if err == nil {
+		return string(data), category, nil
+	}
+	if category != "misc" {
+		if fallback, ferr := read("misc"); ferr == nil {
+			logbuf.Warnf("skills", "playbook %s missing (%v); falling back to misc.md", category, err)
+			return string(fallback), "misc", nil
 		}
-		logbuf.Warnf("skills", "load playbook %s failed: %v", cat, err)
+	}
+	return "", "", fmt.Errorf("load playbook %s: %w", category, err)
+}
+
+// buildPlaybookIndex makes a compact table of contents: first lines after each
+// "## Source:" heading plus all ## / ### technique headings.
+func buildPlaybookIndex(content string, maxChars int) string {
+	if maxChars <= 0 {
+		maxChars = playbookIndexMaxChars
+	}
+	const sourcePreviewLines = 6
+	var b strings.Builder
+	b.WriteString("# Playbook index\n")
+	inSource := false
+	previewLeft := 0
+	for _, raw := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "## Source:") {
+			inSource = true
+			previewLeft = sourcePreviewLines
+			b.WriteByte('\n')
+			b.WriteString(truncateText(line, 200))
+			b.WriteByte('\n')
+			continue
+		}
+		if strings.HasPrefix(line, "## ") || strings.HasPrefix(line, "### ") {
+			inSource = false
+			previewLeft = 0
+			b.WriteString(truncateText(line, 180))
+			b.WriteByte('\n')
+			continue
+		}
+		if inSource && previewLeft > 0 {
+			previewLeft--
+			b.WriteString("  ")
+			b.WriteString(truncateText(line, 220))
+			b.WriteByte('\n')
+		}
+	}
+	out := b.String()
+	if len(out) > maxChars {
+		const suffix = "\n...[index truncated]"
+		cut := maxChars - len(suffix)
+		if cut < 0 {
+			cut = maxChars
+		}
+		out = out[:cut] + suffix
+	}
+	return out
+}
+
+// loadPlaybookIndex returns only the compact index injected into prompts.
+func (s *Service) loadPlaybookIndex(ch db.Challenge) string {
+	content, _, err := s.readSkillFile(routeSkillCategory(ch))
+	if err != nil {
+		logbuf.Warnf("skills", "load playbook index failed: %v", err)
 		return ""
 	}
-	return string(data)
+	return buildPlaybookIndex(content, playbookIndexMaxChars)
+}
+
+// loadPlaybook reads the full playbook text (kept for diagnostics/tests).
+func (s *Service) loadPlaybook(ch db.Challenge) string {
+	content, _, err := s.readSkillFile(routeSkillCategory(ch))
+	if err != nil {
+		logbuf.Warnf("skills", "load playbook failed: %v", err)
+		return ""
+	}
+	return content
+}
+
+// readPlaybookPage returns a byte range of skills/<category>.md (misc fallback).
+func (s *Service) readPlaybookPage(category string, offset, limit int) (string, error) {
+	category = strings.TrimSpace(category)
+	content, used, err := s.readSkillFile(category)
+	if err != nil {
+		return "", err
+	}
+	total := len(content)
+	if offset < 0 {
+		return "", errors.New("offset must be >= 0")
+	}
+	if limit <= 0 {
+		limit = 20000
+	}
+	if limit > MaxOutputBytes {
+		limit = MaxOutputBytes
+	}
+	if offset > total {
+		offset = total
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	page := content[offset:end]
+	var b strings.Builder
+	if used != category {
+		fmt.Fprintf(&b, "playbook %s (fallback to %s.md): total %d bytes, offset %d, returned %d bytes\n", category, used, total, offset, len(page))
+	} else {
+		fmt.Fprintf(&b, "playbook %s: total %d bytes, offset %d, returned %d bytes\n", category, total, offset, len(page))
+	}
+	b.WriteString(page)
+	if end < total {
+		fmt.Fprintf(&b, "\n[next offset %d]", end)
+	}
+	return b.String(), nil
 }

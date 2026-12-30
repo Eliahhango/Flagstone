@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Eliahhango/Flagstone/db"
 )
 
 func TestParsePlan(t *testing.T) {
@@ -284,11 +286,15 @@ func TestExecuteHTTPProbeRequest(t *testing.T) {
 		_, _ = fmt.Fprintf(w, "method=%s header=%s body=%s", r.Method, r.Header.Get("X-Test"), string(body))
 	}))
 	defer srv.Close()
+	scopeEntry, err := httpProbeScope(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
 	out, err := executeHTTPProbe(context.Background(), plan{
 		URL: srv.URL + "/echo", Method: "POST",
 		Headers: map[string]string{"X-Test": "abc", "Content-Type": "text/plain"},
 		Body:    "hello",
-	})
+	}, []db.ApprovedScopeEntry{scopeEntry})
 	if err != nil {
 		t.Fatalf("executeHTTPProbe: %v", err)
 	}
@@ -297,7 +303,7 @@ func TestExecuteHTTPProbeRequest(t *testing.T) {
 			t.Fatalf("probe output missing %q:\n%s", want, out)
 		}
 	}
-	if _, err := executeHTTPProbe(context.Background(), plan{URL: "file:///etc/passwd"}); err == nil {
+	if _, err := executeHTTPProbe(context.Background(), plan{URL: "file:///etc/passwd"}, []db.ApprovedScopeEntry{scopeEntry}); err == nil {
 		t.Fatal("non-http URL must fail")
 	}
 }

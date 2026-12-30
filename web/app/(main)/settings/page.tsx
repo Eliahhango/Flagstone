@@ -18,6 +18,7 @@ import { api, type Settings } from "@/lib/api";
 export default function SettingsPage() {
   const { data, loading, error, reload } = useAsyncData(() => api.getSettings());
   const [maxSteps, setMaxSteps] = React.useState("6");
+  const [solveBatchLimit, setSolveBatchLimit] = React.useState("3");
   const [saving, setSaving] = React.useState(false);
   const [saveError, setSaveError] = React.useState("");
   const [saved, setSaved] = React.useState(false);
@@ -30,7 +31,10 @@ export default function SettingsPage() {
   const [pwDone, setPwDone] = React.useState(false);
 
   React.useEffect(() => {
-    if (data) setMaxSteps(String(data.default_max_steps));
+    if (data) {
+      setMaxSteps(String(data.default_max_steps));
+      setSolveBatchLimit(String(data.solve_batch_limit ?? 3));
+    }
   }, [data]);
 
   async function saveSettings(e: React.FormEvent) {
@@ -39,7 +43,7 @@ export default function SettingsPage() {
     setSaveError("");
     setSaved(false);
     try {
-      await api.updateSettings({ default_max_steps: Number(maxSteps) });
+      await api.updateSettings({ default_max_steps: Number(maxSteps), solve_batch_limit: Number(solveBatchLimit) });
       setSaved(true);
       await reload(true);
     } catch (err) {
@@ -158,6 +162,22 @@ export default function SettingsPage() {
                     <p className="text-muted-foreground text-xs">
                       Stored as solver.max_steps. Existing runs keep their recorded step budget. Hard cap per run is 24
                       steps.
+                    </p>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="solve-batch-limit">Solve batch limit (1–10)</Label>
+                    <Input
+                      id="solve-batch-limit"
+                      type="number"
+                      min={1}
+                      max={10}
+                      value={solveBatchLimit}
+                      onChange={(e) => setSolveBatchLimit(e.target.value)}
+                      required
+                    />
+                    <p className="text-muted-foreground text-xs">
+                      Stored as solver.solve_batch_limit. Caps how many unsolved platform challenges one solve-batch
+                      request may start.
                     </p>
                   </div>
                   {saveError ? <ErrorAlert message={saveError} /> : null}

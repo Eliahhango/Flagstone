@@ -64,12 +64,7 @@ results.
   `{host, port, protocol}` entries. Approving an `http_probe`, `tcp_probe`, or
   an out-of-scope `http_session`/`tcp_session` adds its target(s) to the scope
   and audits `solver.scope.approve`.
-- `http_probe` and `tcp_probe` always request approval. `http_session` (shared
-  cookie jar, redirects up to 5, method/headers/body, up to 20 URLs) and
-  `tcp_session` (up to 50 exchanges, framing `none`, `line`, or `length4` with
-  a 4-byte big-endian length prefix) run without a new approval only when every
-  target is in `approved_scope`; otherwise an approval is created showing the
-  requested scope.
+- `http_probe` and `tcp_probe` always request approval. `http_session` (shared cookie jar persisted per origin to `.flagstone/session.json`, redirects up to 5 checked against approved scope, method/headers/body, up to 20 URLs with optional per-URL `{url, method, body, headers}` overrides) and `tcp_session` (up to 50 exchanges, framing `none`, `line`, `length4` with a 4-byte big-endian length prefix, or `recv_until` literal/`/regex/` with `max_wait_ms` default 1500 ms, cap 60000 ms) run without a new approval only when every target is in `approved_scope`; otherwise an approval is created showing the requested scope. Redirect hops outside approved scope fail with a recorded error and are not contacted.
 - Approval payloads include `scope` entries (for example
   `https://example.com:443`, `tcp://127.0.0.1:1337`) and the UI renders them.
 
@@ -97,10 +92,16 @@ Challenges may include an optional `service` definition:
 **Security limitation:** rootless bubblewrap cannot provide loopback-only
 network access without privileged network namespace setup. While a local
 service is active, `run_python`/`run_command` use `--share-net` so they can
-reach `127.0.0.1:<port>`; external egress is not blocked by the sandbox in that
-mode. Run Flagstone on a trusted host/network when using local services, or
-add an external firewall. Without a service, the sandbox keeps `--unshare-all`
-and has no network.
+reach `127.0.0.1:<port>`. A per-run loopback HTTP/CONNECT egress proxy
+(`FLAGSTONE_EGRESS_PROXY=service-only|always|never`) allows only approved
+scope targets and denies others with HTTP 403, and its start/stop/failure is
+audited. Without `pasta` or `slirp4netns` installed, however, raw sockets inside
+bwrap can bypass the proxy while the proxy is active; the startup log states
+this. Run Flagstone on a trusted host/network when using local services, or
+add an external firewall/network namespace. Without a service, the sandbox
+keeps `--unshare-all` and has no network. The sandbox also masks Flagstone
+state paths (base dir, config, JWT key, database paths, workspace root) before
+binding only the challenge workspace.
 
 ## ELF tooling
 
@@ -118,9 +119,32 @@ installed in the sandbox image.
 - `go run ./scripts/build_skills.go` converts technique files into flat markdown
   playbooks `skills/<category>.md` (capped at ~60 KB each) and writes
   `skills/PROVENANCE.md` with repository URLs, commits, and source lists.
+- The web UI **Skills** page lists playbooks and edits them in place. It uses
+  authenticated `GET /api/skills`, `GET /api/skills/{name}`, and
+  `PUT /api/skills/{name}` (`{content}`). Saves accept 1-40 lowercase
+  letters/digits/hyphens as the name, reject `provenance`, cap content at
+  256 KiB, require valid UTF-8 without NUL, write only inside the configured
+  skills directory, and audit `skill.create` or `skill.update` with target
+  `skill:<name>` and byte count. `PROVENANCE.md` is read-only and excluded
+  from the list. Edited playbooks reload on the next solver prompt.
 - `solver/skills.go` routes challenge category plus attachment signature to a
-  playbook and loads it from disk on each prompt build (hot reload). The
-  playbook is injected under `## Playbook: <category>`. The system prompt
-  states the routing rule: playbook first for strategy, notes for memory,
-  triage for facts, sessions for remote targets; never inline expected flags
-  or bypass verification.
+  playbook and loads it from disk on each prompt build (hot reload). Prompts
+  inject only a compact ~4000-byte index (`## Source:` first lines plus
+  `##`/`###` headings) under `## Playbook index: <category>`.
+- `read_playbook {category, offset, limit}` pages through the full playbook by
+  byte range (default limit 20000, cap 128 KiB, total/next offset reported).
+  Categories must match `^[a-z0-9-]{1,40}$`; missing categories fall back to
+  `misc.md` with an explicit fallback note. Reads use confined file access.
+- The system prompt states the routing rule: playbook index first, then
+  `read_playbook` for full technique sections; notes for memory, triage for
+  facts, sessions for remote targets; never inline expected flags or bypass
+  verification.
+
+## Prompt budget and transport retry
+
+- A transient transport error from the model call (non-context) is retried
+  once after a 1 second backoff; context cancellation, provider not configured,
+  and budget exceeded errors are never retried.
+- When `FLAGSTONE_PROMPT_BUDGET` is set and the assembled prompt exceeds it,
+  compaction shrinks the transcript first, then notes, then the playbook index,
+  logging when compaction fires. Base system and challenge text is never cut.

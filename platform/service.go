@@ -28,8 +28,10 @@ func normalizeKind(kind string) (string, error) {
 		return KindCTFd, nil
 	case KindRCTF:
 		return KindRCTF, nil
+	case KindCustom, "generic", "universal", "other":
+		return KindCustom, nil
 	default:
-		return "", errors.New("kind must be ctfd or rctf")
+		return "", errors.New("kind must be ctfd, rctf, or custom")
 	}
 }
 
@@ -71,11 +73,30 @@ func (s *Service) Connect(ctx context.Context, p db.Platform, cred Credentials) 
 	if err != nil {
 		return p, err
 	}
-	c := &client{base: base, kind: kind, hc: hc, jar: jar}
+	var customCfg *AdapterConfig
+	if kind == KindCustom {
+		cfg, normalized, cerr := ParseAdapterConfig(p.Config)
+		if cerr != nil {
+			return p, cerr
+		}
+		customCfg = &cfg
+		p.Config = normalized
+	}
+	c := &client{base: base, kind: kind, hc: hc, jar: jar, custom: customCfg}
 	cred.AuthMode = mode
 	cred.Username = strings.TrimSpace(cred.Username)
 	cred.Secret = strings.TrimSpace(cred.Secret)
 	switch kind {
+	case KindCustom:
+		if mode == AuthPassword && cred.Username == "" {
+			return p, errors.New("username is required for custom platform password login")
+		}
+		if cred.Secret == "" {
+			return p, errors.New("password or API token is required")
+		}
+		if err := c.customLogin(ctx, cred); err != nil {
+			return p, err
+		}
 	case KindCTFd:
 		if mode == AuthPassword && cred.Username == "" {
 			return p, errors.New("username is required for CTFd password login")
@@ -154,11 +175,68 @@ func (s *Service) clientFor(ctx context.Context, p db.Platform) (*client, error)
 		}
 		secret = dec
 	}
-	c := &client{base: base, kind: kind, hc: hc, jar: jar}
+	var customCfg *AdapterConfig
+	if kind == KindCustom {
+		cfg, _, cerr := ParseAdapterConfig(p.Config)
+		if cerr != nil {
+			return nil, cerr
+		}
+		customCfg = &cfg
+	}
+	c := &client{base: base, kind: kind, hc: hc, jar: jar, custom: customCfg}
 	switch kind {
+	case KindCustom:
+		if p.AuthMode == AuthToken {
+			c.token = secret
+		} else if len(jar.Cookies(base)) == 0 {
+			// The stored session cookies are gone (new platform, restart without
+			// persisted cookies, or expired jar). Re-authenticate once with the
+			// stored encrypted credential instead of making the operator reconnect.
+			if secret == "" || strings.TrimSpace(p.Username) == "" {
+				return nil, fmt.Errorf("%w: platform has no usable session; reconnect it", ErrAuth)
+			}
+			if lerr := c.customLogin(ctx, Credentials{AuthMode: AuthPassword, Username: p.Username, Secret: secret}); lerr != nil {
+				return nil, lerr
+			}
+			if raw, merr := marshalCookies(jar, base); merr == nil {
+				if enc, eerr := EncryptSecret(s.key, raw); eerr == nil {
+					p.Session = enc
+					if s.store == nil {
+						return c, nil
+					}
+					if uerr := s.store.UpdatePlatform(ctx, p); uerr != nil {
+						logbuf.Warnf("platform", "save refreshed custom session for platform #%d failed: %v", p.ID, uerr)
+					}
+				}
+			}
+		}
+		if c.token == "" && len(jar.Cookies(base)) == 0 {
+			return nil, fmt.Errorf("%w: platform has no usable session; reconnect it", ErrAuth)
+		}
+		if customCfg != nil && customCfg.CSRFHeader != "" {
+			c.nonce = c.customNonce(ctx)
+		}
 	case KindCTFd:
 		if p.AuthMode == AuthToken {
 			c.token = secret
+		} else if len(jar.Cookies(base)) == 0 {
+			if secret == "" || strings.TrimSpace(p.Username) == "" {
+				return nil, fmt.Errorf("%w: platform has no usable session; reconnect it", ErrAuth)
+			}
+			if lerr := c.login(ctx, Credentials{AuthMode: AuthPassword, Username: p.Username, Secret: secret}); lerr != nil {
+				return nil, lerr
+			}
+			if raw, merr := marshalCookies(jar, base); merr == nil {
+				if enc, eerr := EncryptSecret(s.key, raw); eerr == nil {
+					p.Session = enc
+					if s.store == nil {
+						return c, nil
+					}
+					if uerr := s.store.UpdatePlatform(ctx, p); uerr != nil {
+						logbuf.Warnf("platform", "save refreshed CTFd session for platform #%d failed: %v", p.ID, uerr)
+					}
+				}
+			}
 		}
 		if c.token == "" && len(jar.Cookies(base)) == 0 {
 			return nil, fmt.Errorf("%w: platform has no usable session; reconnect it", ErrAuth)
@@ -179,6 +257,9 @@ func (s *Service) clientFor(ctx context.Context, p db.Platform) (*client, error)
 			if raw, merr := marshalCookies(jar, base); merr == nil {
 				if enc, eerr := EncryptSecret(s.key, raw); eerr == nil {
 					p.Session = enc
+					if s.store == nil {
+						return c, nil
+					}
 					if uerr := s.store.UpdatePlatform(ctx, p); uerr != nil {
 						logbuf.Warnf("platform", "save refreshed rCTF session for platform #%d failed: %v", p.ID, uerr)
 					}
@@ -207,6 +288,8 @@ func (s *Service) FetchChallenges(ctx context.Context, p db.Platform) ([]Challen
 	switch c.kind {
 	case KindRCTF:
 		list, err = c.rctfChallenges(ctx)
+	case KindCustom:
+		list, err = c.customChallenges(ctx)
 	default:
 		list, err = c.ctfdChallenges(ctx)
 	}
@@ -227,6 +310,8 @@ func (s *Service) FetchChallenge(ctx context.Context, p db.Platform, remoteID st
 	switch c.kind {
 	case KindRCTF:
 		ch, err = c.rctfChallenge(ctx, remoteID)
+	case KindCustom:
+		ch, err = c.customChallenge(ctx, remoteID)
 	default:
 		ch, err = c.ctfdChallenge(ctx, remoteID)
 	}
@@ -267,6 +352,8 @@ func (s *Service) AttemptFlag(ctx context.Context, platformID int64, remoteID, f
 	switch c.kind {
 	case KindRCTF:
 		ok, err = c.rctfAttempt(ctx, remoteID, flag)
+	case KindCustom:
+		ok, err = c.customAttempt(ctx, remoteID, flag)
 	default:
 		ok, err = c.ctfdAttempt(ctx, remoteID, flag)
 	}

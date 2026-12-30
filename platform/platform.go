@@ -228,12 +228,13 @@ func restoreCookies(jar http.CookieJar, base *url.URL, raw string) error {
 
 // client is one authenticated HTTP session against a platform.
 type client struct {
-	base  *url.URL
-	kind  string
-	hc    *http.Client
-	jar   http.CookieJar
-	token string // CTFd API token or rCTF team token
-	nonce string // CTFd CSRF nonce
+	base   *url.URL
+	kind   string
+	hc     *http.Client
+	jar    http.CookieJar
+	token  string // CTFd API token, rCTF team token, or custom platform token
+	nonce  string // CTFd CSRF nonce or custom CSRF token
+	custom *AdapterConfig
 }
 
 func newHTTPClient(base *url.URL) (*http.Client, http.CookieJar, error) {
@@ -300,6 +301,12 @@ func (c *client) request(ctx context.Context, method, target string, headers map
 	if c.kind == KindCTFd && c.nonce != "" {
 		req.Header.Set("CSRF-Token", c.nonce)
 	}
+	if c.kind == KindCustom && c.custom != nil && c.token != "" {
+		req.Header.Set(c.custom.TokenHeader, c.custom.TokenPrefix+c.token)
+	}
+	if c.kind == KindCustom && c.custom != nil && c.custom.CSRFHeader != "" && c.nonce != "" {
+		req.Header.Set(c.custom.CSRFHeader, c.nonce)
+	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		return 0, nil, nil, err
@@ -348,21 +355,86 @@ var (
 	reNonceInput = regexp.MustCompile(`(?is)name\s*=\s*["']nonce["'][^>]*value\s*=\s*["']([^"']+)["']`)
 	reNonceMeta  = regexp.MustCompile(`(?is)csrf[-_]?token["']?\s*(?:content\s*=\s*["']([^"']+)["']|[:=]\s*["']([^"']+)["'])`)
 	reNonceJS    = regexp.MustCompile(`(?is)csrfNonce["']?\s*[:=]\s*["']([^"']+)["']`)
+	reInputTag   = regexp.MustCompile(`(?is)<input\b[^>]*>`)
+	reTokenName  = regexp.MustCompile(`(?i)(csrf|nonce|authenticity|__requestverification|token)`)
 )
+
+func inputAttr(tag, name string) string {
+	re := regexp.MustCompile(`(?is)(?:^|\s)` + regexp.QuoteMeta(name) + `\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
+	m := re.FindStringSubmatch(tag)
+	if len(m) == 0 {
+		return ""
+	}
+	for _, v := range m[1:] {
+		if v != "" {
+			return strings.TrimSpace(html.UnescapeString(v))
+		}
+	}
+	return ""
+}
+
+// extractLoginCSRF returns the actual form field name and value for a login
+// CSRF token. When configured is non-empty it is preferred; otherwise common
+// hidden input names are auto-detected so arbitrary platforms can be connected
+// without adjusting csrf_field.
+func extractLoginCSRF(page, configured string) (field, value string) {
+	var fallbackField, fallbackValue string
+	for _, tag := range reInputTag.FindAllString(page, 200) {
+		name := inputAttr(tag, "name")
+		if name == "" {
+			continue
+		}
+		val := inputAttr(tag, "value")
+		if val == "" {
+			continue
+		}
+		if configured != "" && strings.EqualFold(name, configured) {
+			return name, val
+		}
+		if configured == "" && reTokenName.MatchString(name) {
+			if strings.EqualFold(name, "nonce") {
+				return name, val
+			}
+			if fallbackField == "" {
+				fallbackField, fallbackValue = name, val
+			}
+		}
+	}
+	if fallbackField != "" {
+		return fallbackField, fallbackValue
+	}
+	if v := extractNonce(page); v != "" {
+		if configured != "" {
+			return configured, v
+		}
+		return "csrf_token", v
+	}
+	return "", ""
+}
 
 func extractNonce(page string) string {
 	if m := reNonceInput.FindStringSubmatch(page); len(m) > 1 {
-		return strings.TrimSpace(m[1])
+		return strings.TrimSpace(html.UnescapeString(m[1]))
 	}
 	if m := reNonceMeta.FindStringSubmatch(page); len(m) > 0 {
 		for _, v := range m[1:] {
-			if v = strings.TrimSpace(v); v != "" {
+			if v = strings.TrimSpace(html.UnescapeString(v)); v != "" {
 				return v
 			}
 		}
 	}
 	if m := reNonceJS.FindStringSubmatch(page); len(m) > 1 {
-		return strings.TrimSpace(m[1])
+		return strings.TrimSpace(html.UnescapeString(m[1]))
+	}
+	// Generic hidden CSRF input fallback (csrf_token, _csrf, _token, etc.).
+	for _, tag := range reInputTag.FindAllString(page, 200) {
+		name := inputAttr(tag, "name")
+		if name == "" || !reTokenName.MatchString(name) {
+			continue
+		}
+		if val := inputAttr(tag, "value"); val != "" {
+			return val
+		}
 	}
 	return ""
 }

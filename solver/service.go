@@ -140,13 +140,17 @@ func (s *Service) startChallengeService(ctx context.Context, ch db.Challenge, ru
 		argv := []string{
 			"--ro-bind", "/", "/",
 			"--tmpfs", "/home", "--tmpfs", "/root", "--tmpfs", "/var", "--tmpfs", "/opt", "--tmpfs", "/tmp",
+		}
+		// Mask Flagstone state before re-binding the challenge workspace.
+		argv = append(argv, bwrapMaskArgs(s.sandboxMaskPaths())...)
+		argv = append(argv,
 			"--bind", dir, dir,
 			"--dev", "/dev", "--proc", "/proc",
 			"--unshare-pid", "--die-with-parent", "--new-session",
 			"--setenv", "PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 			"--setenv", "HOME", dir, "--setenv", "TMPDIR", dir,
 			"--chdir", dir, sh, "-lc", ch.Service.Command,
-		}
+		)
 		cmd := exec.Command(bwrap, argv...)
 		cmd.Dir = dir
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

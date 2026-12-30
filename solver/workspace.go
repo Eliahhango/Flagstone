@@ -267,6 +267,10 @@ func (l *limitedBuffer) String() string { return l.buf.String() }
 // runPython executes a Python file inside the bubblewrap sandbox with all
 // mounts read-only except the challenge workspace and no network namespace.
 func runPython(ctx context.Context, dir, script string, args []string, timeout time.Duration, allowService bool) (string, int, error) {
+	return runPythonWithOptions(ctx, dir, script, args, timeout, sandboxOptions{AllowService: allowService})
+}
+
+func runPythonWithOptions(ctx context.Context, dir, script string, args []string, timeout time.Duration, opts sandboxOptions) (string, int, error) {
 	clean, err := cleanRelPath(script)
 	if err != nil {
 		return "", 0, err
@@ -314,6 +318,9 @@ func runPython(ctx context.Context, dir, script string, args []string, timeout t
 		"--tmpfs", "/var",
 		"--tmpfs", "/opt",
 		"--tmpfs", "/tmp",
+	}
+	argv = append(argv, bwrapMaskArgs(opts.MaskPaths)...)
+	argv = append(argv,
 		"--bind", dir, dir,
 		"--dev", "/dev",
 		"--proc", "/proc",
@@ -321,8 +328,9 @@ func runPython(ctx context.Context, dir, script string, args []string, timeout t
 		"--die-with-parent",
 		"--new-session",
 		"--chdir", dir,
-	}
-	if allowService {
+	)
+	argv = append(argv, bwrapProxyEnvArgs(opts.ProxyURL)...)
+	if opts.AllowService {
 		// Local challenge service is running on loopback; share the network
 		// namespace so pwntools can reach 127.0.0.1:<port>.
 		argv = append(argv, "--share-net")
@@ -330,7 +338,7 @@ func runPython(ctx context.Context, dir, script string, args []string, timeout t
 	argv = append(argv, python, clean)
 	argv = append(argv, cleanArgs...)
 	cmd := exec.CommandContext(runCtx, bwrap, argv...)
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + dir, "TMPDIR=" + dir, "PYTHONIOENCODING=utf-8", "PYTHONDONTWRITEBYTECODE=1"}
+	cmd.Env = sandboxEnvWithProxy([]string{"PATH=/usr/bin:/bin", "HOME=" + dir, "TMPDIR=" + dir, "PYTHONIOENCODING=utf-8", "PYTHONDONTWRITEBYTECODE=1"}, opts.ProxyURL)
 	out := &limitedBuffer{max: MaxOutputBytes}
 	cmd.Stdout = out
 	cmd.Stderr = out
@@ -354,6 +362,10 @@ func runPython(ctx context.Context, dir, script string, args []string, timeout t
 // with all mounts read-only except the challenge workspace (plus a temporary
 // /tmp) and no network namespace.
 func runCommand(ctx context.Context, dir, command string, timeout time.Duration, allowService bool) (string, int, error) {
+	return runCommandWithOptions(ctx, dir, command, timeout, sandboxOptions{AllowService: allowService})
+}
+
+func runCommandWithOptions(ctx context.Context, dir, command string, timeout time.Duration, opts sandboxOptions) (string, int, error) {
 	command = strings.TrimSpace(command)
 	if command == "" {
 		return "", 0, errors.New("command is required")
@@ -378,6 +390,9 @@ func runCommand(ctx context.Context, dir, command string, timeout time.Duration,
 		"--tmpfs", "/var",
 		"--tmpfs", "/opt",
 		"--tmpfs", "/tmp",
+	}
+	argv = append(argv, bwrapMaskArgs(opts.MaskPaths)...)
+	argv = append(argv,
 		"--bind", dir, dir,
 		"--dev", "/dev",
 		"--proc", "/proc",
@@ -390,13 +405,14 @@ func runCommand(ctx context.Context, dir, command string, timeout time.Duration,
 		"--setenv", "PYTHONIOENCODING", "utf-8",
 		"--setenv", "PYTHONDONTWRITEBYTECODE", "1",
 		"--chdir", dir,
-	}
-	if allowService {
+	)
+	argv = append(argv, bwrapProxyEnvArgs(opts.ProxyURL)...)
+	if opts.AllowService {
 		argv = append(argv, "--share-net")
 	}
 	argv = append(argv, sh, "-lc", command)
 	cmd := exec.CommandContext(runCtx, bwrap, argv...)
-	cmd.Env = []string{}
+	cmd.Env = sandboxEnvWithProxy([]string{}, opts.ProxyURL)
 	out := &limitedBuffer{max: MaxOutputBytes}
 	cmd.Stdout = out
 	cmd.Stderr = out

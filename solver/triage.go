@@ -37,14 +37,23 @@ const (
 	triageCommandTimout = 6 * time.Second
 )
 
-// fillNotes extracts the condensed trailing notes section for prompts.
+// notesPrompt extracts the condensed trailing notes section for prompts.
 func notesPrompt(dir string) string {
+	return notesPromptLimit(dir, notesPromptBytes)
+}
+
+// notesPromptLimit is notesPrompt with a caller-supplied byte budget used by
+// prompt compaction. A non-positive limit disables the notes section.
+func notesPromptLimit(dir string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
 	data, err := security.ReadFileWithin(dir, notesRelPath, notesMaxBytes)
 	if err != nil || len(bytes.TrimSpace(data)) == 0 {
 		return ""
 	}
-	if len(data) > notesPromptBytes {
-		data = data[len(data)-notesPromptBytes:]
+	if len(data) > limit {
+		data = data[len(data)-limit:]
 		// Avoid starting in the middle of a UTF-8 rune.
 		for len(data) > 0 && !utf8.RuneStart(data[0]) {
 			data = data[1:]

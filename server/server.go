@@ -5,8 +5,10 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Eliahhango/Flagstone/config"
@@ -33,6 +35,9 @@ type Server struct {
 	jwtKey      []byte
 	handler     http.Handler
 	loginLimit  *rateLimiter
+
+	campaignMu      sync.Mutex
+	campaignCancels map[int64]context.CancelFunc
 }
 
 func New(cfg config.Config, store *db.DB) (*Server, error) {
@@ -63,23 +68,48 @@ func New(cfg config.Config, store *db.DB) (*Server, error) {
 	} else if err != nil {
 		logbuf.Warnf("settings", "load default max steps failed: %v", err)
 	}
+	skillsDir := strings.TrimSpace(cfg.SkillsDir)
+	if skillsDir == "" {
+		base := strings.TrimSpace(cfg.BaseDir)
+		if base == "" {
+			base = "."
+		}
+		if absBase, aerr := filepath.Abs(base); aerr == nil {
+			base = absBase
+		}
+		skillsDir = filepath.Join(base, "skills")
+	}
+	if absSkills, aerr := filepath.Abs(skillsDir); aerr == nil {
+		skillsDir = absSkills
+	}
+	cfg.SkillsDir = skillsDir
+	if cfg.SolveBatchLimit <= 0 {
+		cfg.SolveBatchLimit = 3
+	}
+	if cfg.SolveBatchLimit > 10 {
+		cfg.SolveBatchLimit = 10
+	}
 	svc := solver.New(store, mgr, cfg.WorkspaceRoot, defaultSteps, cfg.MaxTokens)
 	svc.SetMaxStepsLimit(stepsLimit)
 	svc.SetCompletionTokens(cfg.CompletionTokens)
 	svc.SetResumeStepDelta(cfg.ResumeStepDelta)
-	svc.SetSkillsDir(cfg.SkillsDir)
+	svc.SetSkillsDir(skillsDir)
+	svc.SetEgressMode(cfg.EgressProxy)
+	svc.SetPromptBudget(cfg.PromptBudget)
+	svc.SetSandboxPaths(cfg.BaseDir, cfg.JWTKeyPath, config.Path(cfg.BaseDir), cfg.DatabaseDSN)
 	platformKey := platform.DeriveKey(key)
 	platformSvc := platform.NewService(store, platformKey)
 	svc.SetFlagVerifier(platformSvc)
 	s := &Server{
-		cfg:         cfg,
-		store:       store,
-		solver:      svc,
-		provider:    mgr,
-		platforms:   platformSvc,
-		platformKey: platformKey,
-		jwtKey:      key,
-		loginLimit:  newRateLimiter(10, 5*time.Minute),
+		cfg:             cfg,
+		store:           store,
+		solver:          svc,
+		provider:        mgr,
+		platforms:       platformSvc,
+		platformKey:     platformKey,
+		jwtKey:          key,
+		loginLimit:      newRateLimiter(10, 5*time.Minute),
+		campaignCancels: map[int64]context.CancelFunc{},
 	}
 	if profile, err := store.ActiveLLMProfile(startupCtx); err == nil {
 		mgr.UseProfile(profile.Name, llmProviderConfig(profile))
@@ -90,6 +120,11 @@ func New(cfg config.Config, store *db.DB) (*Server, error) {
 		logbuf.Warnf("solver", "recover interrupted solver runs failed: %v", err)
 	} else if n > 0 {
 		logbuf.Warnf("solver", "marked %d interrupted solver run(s) as paused after restart (resume via API)", n)
+	}
+	if n, err := store.RecoverInterruptedPlatformCampaigns(startupCtx); err != nil {
+		logbuf.Warnf("campaign", "recover interrupted platform campaigns failed: %v", err)
+	} else if n > 0 {
+		logbuf.Warnf("campaign", "marked %d interrupted platform campaign(s) as paused after restart", n)
 	}
 	s.handler = s.routes()
 	return s, nil
@@ -124,6 +159,10 @@ func (s *Server) routes() http.Handler {
 
 	api.HandleFunc("GET /api/approvals", s.handleListApprovals)
 	api.HandleFunc("POST /api/approvals/{id}/decide", s.handleDecideApproval)
+
+	api.HandleFunc("GET /api/skills", s.handleListSkills)
+	api.HandleFunc("GET /api/skills/{name}", s.handleGetSkill)
+	api.HandleFunc("PUT /api/skills/{name}", s.handlePutSkill)
 
 	api.HandleFunc("GET /api/audit-log", s.handleAuditLog)
 	api.HandleFunc("GET /api/dashboard", s.handleDashboard)
@@ -160,6 +199,16 @@ func (s *Server) routes() http.Handler {
 	api.HandleFunc("POST /api/platforms/{id}/challenges/{remoteId}/import", s.handleImportPlatformChallenge)
 	api.HandleFunc("POST /api/platforms/{id}/solve-batch", s.handlePlatformSolveBatch)
 	api.HandleFunc("GET /api/platforms/{id}/browse", s.handlePlatformBrowse)
+	api.HandleFunc("GET /api/platforms/{id}/campaigns", s.handleListCampaigns)
+	api.HandleFunc("POST /api/platforms/{id}/campaigns", s.handleStartCampaign)
+	api.HandleFunc("GET /api/campaigns/{id}", s.handleGetCampaign)
+	api.HandleFunc("POST /api/campaigns/{id}/cancel", s.handleCancelCampaign)
+
+	api.HandleFunc("GET /api/findings", s.handleListFindings)
+	api.HandleFunc("POST /api/findings", s.handleCreateFinding)
+	api.HandleFunc("GET /api/findings/{id}", s.handleGetFinding)
+	api.HandleFunc("PUT /api/findings/{id}", s.handleUpdateFinding)
+	api.HandleFunc("DELETE /api/findings/{id}", s.handleDeleteFinding)
 
 	root := http.NewServeMux()
 	root.Handle("/api/", s.requireAuth(api))

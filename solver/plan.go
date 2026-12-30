@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Eliahhango/Flagstone/db"
+	"github.com/Eliahhango/Flagstone/logbuf"
 )
 
 type plan struct {
@@ -30,9 +33,12 @@ type plan struct {
 	Writeup        string            `json:"writeup"`
 	Summary        string            `json:"summary"`
 	Text           string            `json:"text"`
-	Urls           []string          `json:"urls"`
+	Urls           sessionRequests   `json:"urls"`
 	Exchanges      []exchange        `json:"exchanges"`
 	Framing        string            `json:"framing"`
+	Category       string            `json:"category"`
+	Offset         int               `json:"offset"`
+	Limit          int               `json:"limit"`
 }
 
 // exchange is one send/recv round in a tcp_session action.
@@ -40,22 +46,25 @@ type exchange struct {
 	Data      string `json:"data"`
 	RecvBytes int    `json:"recv_bytes,omitempty"`
 	WaitMS    int    `json:"wait_ms,omitempty"`
+	Until     string `json:"until,omitempty"`
+	MaxWaitMS int    `json:"max_wait_ms,omitempty"`
 }
 
 var allowedActions = map[string]bool{
-	"list_files":   true,
-	"read_file":    true,
-	"write_file":   true,
-	"search_files": true,
-	"run_python":   true,
-	"run_command":  true,
-	"http_probe":   true,
-	"tcp_probe":    true,
-	"http_session": true,
-	"tcp_session":  true,
-	"add_note":     true,
-	"read_notes":   true,
-	"submit":       true,
+	"list_files":    true,
+	"read_file":     true,
+	"write_file":    true,
+	"search_files":  true,
+	"run_python":    true,
+	"run_command":   true,
+	"http_probe":    true,
+	"tcp_probe":     true,
+	"http_session":  true,
+	"tcp_session":   true,
+	"add_note":      true,
+	"read_notes":    true,
+	"read_playbook": true,
+	"submit":        true,
 }
 
 // parsePlan extracts a strict JSON action object from a model reply. Code
@@ -139,6 +148,20 @@ func parsePlan(reply string) (plan, error) {
 		if strings.ContainsRune(p.Text, 0) {
 			return p, fmt.Errorf("action add_note text contains NUL bytes")
 		}
+	case "read_playbook":
+		p.Category = strings.TrimSpace(p.Category)
+		if !skillCategoryRe.MatchString(p.Category) || filepath.Base(p.Category) != p.Category {
+			return p, fmt.Errorf("action read_playbook category must match ^[a-z0-9-]{1,40}$")
+		}
+		if p.Offset < 0 || p.Limit < 0 {
+			return p, fmt.Errorf("action read_playbook offset and limit must be >= 0")
+		}
+		if p.Limit == 0 {
+			p.Limit = 20000
+		}
+		if p.Limit > MaxOutputBytes {
+			p.Limit = MaxOutputBytes
+		}
 	case "submit":
 		if strings.TrimSpace(p.Flag) == "" && strings.TrimSpace(p.Writeup) == "" {
 			return p, fmt.Errorf("action submit requires flag and writeup")
@@ -172,22 +195,26 @@ You must reply with ONE JSON object and nothing else. No markdown fences, no pro
 {"thought":"...","action":"run_command","command":"file * && strings -n 6 *.bin | head -50","timeout_seconds":15}
 {"thought":"...","action":"add_note","text":"key finding to remember across steps"}
 {"thought":"...","action":"read_notes"}
+{"thought":"...","action":"read_playbook","category":"web","offset":0,"limit":20000}
 {"thought":"...","action":"http_probe","method":"GET","url":"http://...","headers":{"Cookie":"a=b"},"body":""}
 {"thought":"...","action":"tcp_probe","host":"127.0.0.1","port":1337,"data":"hello\n"}
 {"thought":"...","action":"http_session","method":"GET","urls":["http://..."],"headers":{"Cookie":"a=b"},"body":""}
+{"thought":"...","action":"http_session","urls":[{"url":"http://.../login","method":"POST","body":"u=a&p=b","headers":{"Content-Type":"application/x-www-form-urlencoded"}},{"url":"http://.../me"}]}
 {"thought":"...","action":"tcp_session","host":"127.0.0.1","port":1337,"framing":"line","exchanges":[{"data":"hello\n","recv_bytes":4096,"wait_ms":1000}]}
+{"thought":"...","action":"tcp_session","host":"127.0.0.1","port":1337,"framing":"recv_until","exchanges":[{"data":"...","until":"/end of turn/","max_wait_ms":3000}]}
 {"thought":"...","action":"submit","flag":"flag{...}","writeup":"# ...explanation of vulnerability and exploit steps...","summary":"one line"}
 
 Tool notes:
 - Work only inside the challenge workspace using relative paths; no absolute paths or "..".
 - read_file is for UTF-8 text. For binary artifacts (ELF, images, archives, pcaps, crypto data), use run_python or run_command with tools such as file, strings, xxd, readelf, objdump, nm, unzip, tar, python3, PIL, cryptography, numpy, sympy; OCR/barcode tooling tesseract, zbarimg, and pwntools are available when installed in the image.
 - add_note stores a finding in notes.md and read_notes returns it. Notes are also injected into every prompt (last ~4KB), so use add_note for durable memory across long runs.
+- The Playbook section is a compact index. Use read_playbook to pull full technique sections on demand (category is a-z0-9-, up to 40 chars; missing categories fall back to misc.md). Page with offset and limit; the result reports total size.
 - A deterministic pre-computed triage pass (file type, size, sha256, strings, entropy, archive listings, exif, OCR when available) is injected under "Pre-computed artifact triage". Trust it for facts before spending steps on file/strings/entropy/archive basics.
 - run_python executes a .py file in a bubblewrap sandbox with NO network, read-only system mounts, and only the workspace writable (plus a temporary /tmp).
 - run_command executes a bounded shell command (sh -lc) in the same bubblewrap sandbox: NO network, read-only system, workspace writable, output capped. Use it for file/strings/readelf/objdump/unzip and one-shot pipelines.
 - search_files runs a Go regular expression across UTF-8 text files under the optional workspace subdirectory path (default "."). Use it to find clues, keys, formats, and hidden references fast.
 - http_probe (method GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS, optional headers and body) and tcp_probe (host, port, data) pause for explicit human approval and make ONE bounded request to the exact target shown. Prefer local analysis first; use them when the challenge targets a service.
-- http_session and tcp_session run multiple HTTP exchanges (with a cookie jar and redirects) or TCP send/recv exchanges WITHOUT per-request approval only for host:port/protocol targets already in the run's approved scope. Any target outside approved scope still pauses for human approval. Prefer sessions for iterative web/pwn interaction after the first approved probe.
+- http_session and tcp_session run multiple HTTP exchanges (with a cookie jar and redirects) or TCP send/recv exchanges WITHOUT per-request approval only for host:port/protocol targets already in the run's approved scope. Any target outside approved scope still pauses for human approval. Prefer sessions for iterative web/pwn interaction after the first approved probe. cookies persist across http_session actions within a run; the jar is reloaded automatically. Redirect targets are also checked against approved scope. tcp_session framing recv_until reads until the exchange "until" literal (or /regex/) appears or max_wait_ms elapses.
 - Routing rule: use the matching Playbook knowledge first for technique strategy, notes (add_note/read_notes) for memory across steps, pre-computed triage for artifact facts, and sessions for remote targets. Do not re-derive what the playbook, notes, or triage already state.
 - For ELF attachments Flagstone copies the matching interpreter (ld) and libc.so.6 into the workspace; use pwntools with pwn.ELF(path, libc='./libc.so.6', ld='./'+ldName) from run_python when pwntools is installed in the sandbox image.
 - Never inline or guess an expected flag; never try to bypass flag verification. Submit only a flag found in the challenge evidence.
@@ -201,7 +228,92 @@ CTF playbook:
 4. Exploit: implement a clean PoC script that reproduces the solve end-to-end and prints the flag.
 5. Verify: run the PoC, check the flag format, then submit with a detailed writeup and summary.`
 
+const defaultTranscriptPromptBytes = 26000
+
+func clipToBudget(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	if len(s) <= max {
+		return s
+	}
+	const suffix = "\n...[truncated]"
+	if max <= len(suffix) {
+		return s[:max]
+	}
+	cut := max - len(suffix)
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + suffix
+}
+
 func buildPrompt(ch db.Challenge, run db.SolverRun, files []string, steps []db.SolverStep, dir, playbook string) string {
+	return buildPromptWithBudget(ch, run, files, steps, dir, playbook, 0)
+}
+
+// buildPromptWithBudget renders the solver prompt. When budget > 0 and the
+// assembled prompt exceeds it, optional sections shrink in a fixed order:
+// transcript first, then notes, then playbook index. Base system and challenge
+// text is never cut.
+func buildPromptWithBudget(ch db.Challenge, run db.SolverRun, files []string, steps []db.SolverStep, dir, playbook string, budget int) string {
+	transcriptBudget := defaultTranscriptPromptBytes
+	notesBudget := notesPromptBytes
+	playbookBudget := len(playbook)
+	if playbookBudget > playbookIndexMaxChars {
+		playbookBudget = playbookIndexMaxChars
+	}
+	render := func() string {
+		return renderPrompt(ch, run, files, steps, dir, playbook, transcriptBudget, notesBudget, playbookBudget)
+	}
+	out := render()
+	if budget <= 0 || len(out) <= budget {
+		return out
+	}
+	original := len(out)
+	var adjustments []string
+	shrink := func(name string, val *int) bool {
+		if len(out) <= budget || *val <= 0 {
+			return false
+		}
+		before := len(out)
+		excess := len(out) - budget
+		nv := *val - excess
+		if nv < 0 {
+			nv = 0
+		}
+		*val = nv
+		out = render()
+		if len(out) >= before && nv > 0 {
+			// The section has a granularity floor (for example the newest
+			// transcript line). Drop it fully so compaction still converges.
+			nv = 0
+			*val = 0
+			out = render()
+		}
+		adjustments = append(adjustments, fmt.Sprintf("%s=%d", name, nv))
+		return true
+	}
+	for pass := 0; pass < 4 && len(out) > budget; pass++ {
+		changed := false
+		if shrink("transcript", &transcriptBudget) {
+			changed = true
+		}
+		if len(out) > budget && shrink("notes", &notesBudget) {
+			changed = true
+		}
+		if len(out) > budget && shrink("playbook", &playbookBudget) {
+			changed = true
+		}
+		if !changed {
+			break
+		}
+	}
+	logbuf.Infof("solver", "prompt compaction fired: budget=%d original=%d final=%d adjustments=%v", budget, original, len(out), adjustments)
+	return out
+}
+
+func renderPrompt(ch db.Challenge, run db.SolverRun, files []string, steps []db.SolverStep, dir, playbook string, transcriptBudget, notesBudget, playbookBudget int) string {
 	var b strings.Builder
 	b.WriteString(systemPrompt)
 	b.WriteString("\n\n## Challenge\n")
@@ -214,10 +326,10 @@ func buildPrompt(ch db.Challenge, run db.SolverRun, files []string, steps []db.S
 	if strings.TrimSpace(ch.ConnectionInfo) != "" {
 		fmt.Fprintf(&b, "\n\nConnection info:\n%s\n", ch.ConnectionInfo)
 	}
-	if strings.TrimSpace(playbook) != "" {
-		fmt.Fprintf(&b, "\n\n## Playbook: %s\n", ch.Category)
-		b.WriteString(truncateText(playbook, 18000))
-		b.WriteString("\n")
+	if strings.TrimSpace(playbook) != "" && playbookBudget > 0 {
+		fmt.Fprintf(&b, "\n\n## Playbook index: %s\n", ch.Category)
+		b.WriteString(clipToBudget(playbook, playbookBudget))
+		b.WriteString("\nUse read_playbook with this category to pull full technique sections on demand.\n")
 	}
 	b.WriteString("\n\n## Workspace files\n")
 	if len(files) == 0 {
@@ -235,7 +347,7 @@ func buildPrompt(ch db.Challenge, run db.SolverRun, files []string, steps []db.S
 			break
 		}
 	}
-	if notes := notesPrompt(dir); notes != "" {
+	if notes := notesPromptLimit(dir, notesBudget); notes != "" {
 		b.WriteString("\n## Notes\n")
 		b.WriteString(notes)
 		b.WriteString("\n")
@@ -250,8 +362,10 @@ func buildPrompt(ch db.Challenge, run db.SolverRun, files []string, steps []db.S
 	b.WriteString("\n## Transcript so far\n")
 	if len(steps) == 0 {
 		b.WriteString("(no actions yet)\n")
+	} else if transcriptBudget <= 0 {
+		b.WriteString("(transcript omitted to fit prompt budget)\n")
 	} else {
-		b.WriteString(buildTranscript(steps, 26000))
+		b.WriteString(buildTranscript(steps, transcriptBudget))
 		if hint := stuckHint(steps); hint != "" {
 			b.WriteString(hint)
 		}

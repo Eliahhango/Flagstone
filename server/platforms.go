@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -18,17 +19,18 @@ import (
 )
 
 type platformRequest struct {
-	Name       string `json:"name"`
-	Kind       string `json:"kind"`
-	BaseURL    string `json:"base_url"`
-	Username   string `json:"username"`
-	AuthMode   string `json:"auth_mode"`
-	Password   string `json:"password"`
-	APIToken   string `json:"api_token"`
-	AutoSolve  bool   `json:"auto_solve"`
-	AutoSubmit bool   `json:"auto_submit"`
-	FlagRegex  string `json:"flag_regex"`
-	Reconnect  bool   `json:"reconnect"`
+	Name       string          `json:"name"`
+	Kind       string          `json:"kind"`
+	BaseURL    string          `json:"base_url"`
+	Username   string          `json:"username"`
+	AuthMode   string          `json:"auth_mode"`
+	Password   string          `json:"password"`
+	APIToken   string          `json:"api_token"`
+	AutoSolve  bool            `json:"auto_solve"`
+	AutoSubmit bool            `json:"auto_submit"`
+	FlagRegex  string          `json:"flag_regex"`
+	Config     json.RawMessage `json:"config"`
+	Reconnect  bool            `json:"reconnect"`
 }
 
 type platformImportRequest struct {
@@ -42,8 +44,12 @@ func normalizePlatformRequest(req platformRequest) (kind, mode string, err error
 	if kind == "" {
 		kind = platform.KindCTFd
 	}
-	if kind != platform.KindCTFd && kind != platform.KindRCTF {
-		return "", "", errors.New("kind must be ctfd or rctf")
+	switch kind {
+	case platform.KindCTFd, platform.KindRCTF, platform.KindCustom:
+	case "generic", "universal", "other":
+		kind = platform.KindCustom
+	default:
+		return "", "", errors.New("kind must be ctfd, rctf, or custom")
 	}
 	mode = strings.ToLower(strings.TrimSpace(req.AuthMode))
 	if kind == platform.KindRCTF {
@@ -58,6 +64,17 @@ func normalizePlatformRequest(req platformRequest) (kind, mode string, err error
 		return "", "", errors.New("rCTF connections use a team token")
 	}
 	return kind, mode, nil
+}
+
+func normalizePlatformConfig(kind string, raw json.RawMessage) (json.RawMessage, error) {
+	if kind != platform.KindCustom {
+		return nil, nil
+	}
+	_, normalized, err := platform.ParseAdapterConfig(raw)
+	if err != nil {
+		return nil, err
+	}
+	return normalized, nil
 }
 
 func secretFromRequest(req platformRequest, mode string) string {
@@ -138,6 +155,11 @@ func (s *Server) handleCreatePlatform(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	config, err := normalizePlatformConfig(kind, req.Config)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	secret := secretFromRequest(req, mode)
 	if secret == "" {
 		if mode == platform.AuthToken {
@@ -153,7 +175,7 @@ func (s *Server) handleCreatePlatform(w http.ResponseWriter, r *http.Request) {
 	}
 	candidate := db.Platform{
 		Name: name, Kind: kind, BaseURL: baseURL, Username: strings.TrimSpace(req.Username),
-		AuthMode: mode, AutoSolve: req.AutoSolve, AutoSubmit: req.AutoSubmit, FlagRegex: flagRegex,
+		AuthMode: mode, AutoSolve: req.AutoSolve, AutoSubmit: req.AutoSubmit, FlagRegex: flagRegex, Config: config,
 	}
 	connected, err := s.platforms.Connect(r.Context(), candidate, platform.Credentials{
 		AuthMode: mode, Username: candidate.Username, Secret: secret,
@@ -220,6 +242,11 @@ func (s *Server) handleUpdatePlatform(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	config, err := normalizePlatformConfig(kind, req.Config)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	updated := existing
 	updated.Name = name
 	updated.Kind = kind
@@ -229,9 +256,15 @@ func (s *Server) handleUpdatePlatform(w http.ResponseWriter, r *http.Request) {
 	updated.AutoSolve = req.AutoSolve
 	updated.AutoSubmit = req.AutoSubmit
 	updated.FlagRegex = flagRegex
+	configChanged := kind == platform.KindCustom && string(config) != string(existing.Config)
+	if kind != platform.KindCustom {
+		updated.Config = nil
+	} else {
+		updated.Config = config
+	}
 
 	secret := secretFromRequest(req, mode)
-	needsConnect := secret != "" || req.Reconnect ||
+	needsConnect := secret != "" || req.Reconnect || configChanged ||
 		existing.BaseURL != updated.BaseURL || existing.Kind != updated.Kind ||
 		existing.Username != updated.Username || existing.AuthMode != updated.AuthMode
 	if needsConnect {
@@ -634,12 +667,14 @@ func (s *Server) handlePlatformSolveBatch(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	maxLimit := s.effectiveSolveBatchLimit(r.Context())
 	limit := req.Limit
-	if limit <= 0 {
+	if limit == 0 {
 		limit = 1
 	}
-	if limit > 3 {
-		limit = 3
+	if limit < 1 || limit > maxLimit {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("limit must be 1-%d", maxLimit))
+		return
 	}
 	if !s.provider.Configured() {
 		writeErr(w, http.StatusServiceUnavailable, "LLM provider is not configured; add a model connection before auto-solving")
@@ -695,7 +730,7 @@ func (s *Server) handlePlatformSolveBatch(w http.ResponseWriter, r *http.Request
 		})
 		started++
 	}
-	s.auditPlatform(r.Context(), "platform.solve_batch", p, map[string]any{"started": started, "limit": limit})
+	s.auditPlatform(r.Context(), "platform.solve_batch", p, map[string]any{"started": started, "limit": limit, "max_limit": maxLimit})
 	writeJSON(w, http.StatusOK, map[string]any{"started": started, "results": results})
 }
 

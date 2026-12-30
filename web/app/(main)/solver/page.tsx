@@ -60,6 +60,7 @@ const STEP_LABELS: Record<string, string> = {
   tcp_session: "TCP session",
   add_note: "add note",
   read_notes: "read notes",
+  read_playbook: "read playbook",
   triage: "artifact triage",
   approval: "approval",
   submit: "submit",
@@ -86,6 +87,8 @@ export default function SolverPage() {
   const [resumeError, setResumeError] = React.useState("");
   const [notesText, setNotesText] = React.useState("");
   const [notesError, setNotesError] = React.useState("");
+  const [sessionText, setSessionText] = React.useState("");
+  const [sessionError, setSessionError] = React.useState("");
 
   const [previewPath, setPreviewPath] = React.useState("");
   const [previewContent, setPreviewContent] = React.useState("");
@@ -170,6 +173,46 @@ export default function SolverPage() {
       alive = false;
     };
   }, [selectedRunId, detail]);
+
+  // Session cookie viewer: load the persisted per-origin cookie jar when present.
+  React.useEffect(() => {
+    if (!selectedRunId || !detail || detail.run.id !== selectedRunId) return;
+    const sessionRel = ".flagstone/session.json";
+    if (!detail.files.includes(sessionRel)) {
+      setSessionText("");
+      setSessionError("");
+      return;
+    }
+    let alive = true;
+    api
+      .readRunFile(selectedRunId, sessionRel)
+      .then((text) => {
+        if (alive) {
+          setSessionText(text);
+          setSessionError("");
+        }
+      })
+      .catch((err) => {
+        if (alive) setSessionError(err instanceof Error ? err.message : "Could not load .flagstone/session.json.");
+      });
+    return () => {
+      alive = false;
+    };
+  }, [selectedRunId, detail]);
+
+  const sessionHosts = React.useMemo(() => {
+    if (!sessionText.trim()) return [];
+    try {
+      const parsed = JSON.parse(sessionText) as { hosts?: Record<string, unknown> };
+      const hosts = parsed.hosts && typeof parsed.hosts === "object" ? parsed.hosts : {};
+      return Object.entries(hosts).map(([host, value]) => ({
+        host,
+        cookies: Array.isArray(value) ? (value as Record<string, unknown>[]) : [],
+      }));
+    } catch {
+      return null;
+    }
+  }, [sessionText]);
 
   // Live polling only while the selected run is active.
   const selectedStatus = detail?.run.status;
@@ -560,6 +603,55 @@ export default function SolverPage() {
                     )}
                   </CardContent>
                 </Card>
+
+                {files.includes(".flagstone/session.json") ? (
+                  <Card>
+                    <CardHeader>
+                      <CardTitle className="text-base">Session cookies</CardTitle>
+                      <CardDescription>
+                        Persisted per-origin cookie jar from .flagstone/session.json, reloaded by later http_session
+                        actions in this run.
+                      </CardDescription>
+                    </CardHeader>
+                    <CardContent>
+                      {sessionError ? (
+                        <ErrorAlert message={sessionError} />
+                      ) : sessionHosts === null ? (
+                        <p className="text-muted-foreground text-sm">Session file is not valid JSON.</p>
+                      ) : sessionHosts.length === 0 ? (
+                        <p className="text-muted-foreground text-sm">No persisted cookies for this run yet.</p>
+                      ) : (
+                        <div className="space-y-3">
+                          {sessionHosts.map((entry) => (
+                            <div key={entry.host} className="rounded-lg border px-3 py-2">
+                              <p className="font-mono text-xs font-medium">{entry.host}</p>
+                              {entry.cookies.length === 0 ? (
+                                <p className="text-muted-foreground mt-1 text-xs">No cookies.</p>
+                              ) : (
+                                <div className="mt-1.5 space-y-1">
+                                  {entry.cookies.map((c, idx) => (
+                                    <div key={`${entry.host}-${String(c.name)}-${idx}`} className="flex flex-wrap items-center gap-1.5 text-xs">
+                                      <Badge variant="outline" className="font-mono text-[10px]">
+                                        {String(c.name ?? "")}
+                                      </Badge>
+                                      <span className="break-all font-mono text-muted-foreground">
+                                        {String(c.value ?? "")}
+                                      </span>
+                                      {c.path ? <span className="text-[10px] text-muted-foreground">path={String(c.path)}</span> : null}
+                                      {c.expires ? (
+                                        <span className="text-[10px] text-muted-foreground">expires={String(c.expires)}</span>
+                                      ) : null}
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </CardContent>
+                  </Card>
+                ) : null}
 
                 <Card>
                   <CardHeader>

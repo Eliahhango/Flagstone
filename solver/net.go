@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -114,8 +115,28 @@ func validateProbeURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
+// checkRedirectScope validates a redirect target and enforces approved scope
+// before the HTTP client follows it.
+func checkRedirectScope(req *http.Request, via []*http.Request, maxHops int, scope []db.ApprovedScopeEntry) error {
+	if len(via) >= maxHops {
+		return errors.New("too many redirects")
+	}
+	target := req.URL.String()
+	if _, err := validateProbeURL(target); err != nil {
+		return err
+	}
+	entry, err := httpProbeScope(target)
+	if err != nil {
+		return err
+	}
+	if !scopeAllows(scope, entry) {
+		return fmt.Errorf("redirect target %s (%s://%s:%d) is outside approved scope", target, entry.Protocol, entry.Host, entry.Port)
+	}
+	return nil
+}
+
 // executeHTTPProbe performs one bounded HTTP request for an approved plan.
-func executeHTTPProbe(ctx context.Context, p plan) (string, error) {
+func executeHTTPProbe(ctx context.Context, p plan, scope []db.ApprovedScopeEntry) (string, error) {
 	u, err := validateProbeURL(p.URL)
 	if err != nil {
 		return "", err
@@ -129,11 +150,7 @@ func executeHTTPProbe(ctx context.Context, p plan) (string, error) {
 	client := &http.Client{
 		Timeout: 12 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 3 {
-				return errors.New("too many redirects")
-			}
-			_, verr := validateProbeURL(req.URL.String())
-			return verr
+			return checkRedirectScope(req, via, 3, scope)
 		},
 	}
 	var reader io.Reader
@@ -232,33 +249,110 @@ const (
 	maxSessionRespBytes = 16 << 10
 )
 
+// sessionRequest is one http_session target with optional method/body/headers
+// overrides. Plain string URLs decode into a sessionRequest with only URL set.
+type sessionRequest struct {
+	URL     string            `json:"url"`
+	Method  string            `json:"method,omitempty"`
+	Body    string            `json:"body,omitempty"`
+	Headers map[string]string `json:"headers,omitempty"`
+}
+
+type sessionRequests []sessionRequest
+
+func (s *sessionRequests) UnmarshalJSON(data []byte) error {
+	var raws []json.RawMessage
+	if err := json.Unmarshal(data, &raws); err != nil {
+		return err
+	}
+	out := make(sessionRequests, 0, len(raws))
+	for _, raw := range raws {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) > 0 && trimmed[0] == '"' {
+			var u string
+			if err := json.Unmarshal(raw, &u); err != nil {
+				return err
+			}
+			out = append(out, sessionRequest{URL: u})
+			continue
+		}
+		var req sessionRequest
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			return fmt.Errorf("http_session url override: %w", err)
+		}
+		out = append(out, req)
+	}
+	*s = out
+	return nil
+}
+
+func sessionURLStrings(p plan) []string {
+	out := make([]string, 0, len(p.Urls))
+	for _, req := range p.Urls {
+		out = append(out, req.URL)
+	}
+	if len(out) == 0 && strings.TrimSpace(p.URL) != "" {
+		out = append(out, p.URL)
+	}
+	return out
+}
+
 func normalizeHTTPSessionPlan(p *plan) error {
-	urls := make([]string, 0, len(p.Urls)+1)
-	for _, raw := range p.Urls {
-		raw = strings.TrimSpace(raw)
-		if raw != "" {
-			urls = append(urls, raw)
-		}
-	}
-	if len(urls) == 0 && strings.TrimSpace(p.URL) != "" {
-		urls = append(urls, strings.TrimSpace(p.URL))
-	}
-	if len(urls) == 0 {
-		return errors.New("http_session requires url or urls")
-	}
-	if len(urls) > maxSessionRequests {
-		return fmt.Errorf("http_session allows at most %d requests", maxSessionRequests)
-	}
-	for _, raw := range urls {
-		if _, err := validateProbeURL(raw); err != nil {
-			return err
-		}
-	}
-	method, headers, body, err := normalizeHTTPProbe(p.Method, p.Headers, p.Body)
+	topMethod, topHeaders, topBody, err := normalizeHTTPProbe(p.Method, p.Headers, p.Body)
 	if err != nil {
 		return err
 	}
-	p.Urls, p.URL, p.Method, p.Headers, p.Body = urls, urls[0], method, headers, body
+	reqs := make(sessionRequests, 0, len(p.Urls)+1)
+	for _, r := range p.Urls {
+		r.URL = strings.TrimSpace(r.URL)
+		if r.URL == "" {
+			continue
+		}
+		method := r.Method
+		if strings.TrimSpace(method) == "" {
+			method = topMethod
+		}
+		merged := map[string]string{}
+		for k, v := range topHeaders {
+			merged[k] = v
+		}
+		for k, v := range r.Headers {
+			merged[k] = v
+		}
+		body := r.Body
+		if body == "" {
+			body = topBody
+		}
+		m, h, b, nerr := normalizeHTTPProbe(method, merged, body)
+		if nerr != nil {
+			return nerr
+		}
+		r.Method, r.Headers, r.Body = m, h, b
+		reqs = append(reqs, r)
+	}
+	if len(reqs) == 0 && strings.TrimSpace(p.URL) != "" {
+		reqs = append(reqs, sessionRequest{URL: strings.TrimSpace(p.URL), Method: topMethod, Headers: topHeaders, Body: topBody})
+	}
+	if len(reqs) == 0 {
+		return errors.New("http_session requires url or urls")
+	}
+	if len(reqs) > maxSessionRequests {
+		return fmt.Errorf("http_session allows at most %d requests", maxSessionRequests)
+	}
+	for _, r := range reqs {
+		if _, err := validateProbeURL(r.URL); err != nil {
+			return err
+		}
+	}
+	p.Urls = reqs
+	p.URL = reqs[0].URL
+	// Keep the top-level defaults (not the first request's overrides) so a
+	// second normalization pass stays idempotent for per-URL overrides.
+	p.Method = topMethod
+	p.Headers = topHeaders
+	p.Body = topBody
 	return nil
 }
 
@@ -276,8 +370,10 @@ func normalizeTCPSessionPlan(p *plan) error {
 		framing = "line"
 	case "length4", "len4", "pwntools":
 		framing = "length4"
+	case "recv_until", "until":
+		framing = "recv_until"
 	default:
-		return errors.New("tcp_session framing must be none, line, or length4")
+		return errors.New("tcp_session framing must be none, line, length4, or recv_until")
 	}
 	p.Framing = framing
 	if len(p.Exchanges) == 0 && p.Data != "" {
@@ -309,8 +405,51 @@ func normalizeTCPSessionPlan(p *plan) error {
 		if ex.WaitMS > 60000 {
 			ex.WaitMS = 60000
 		}
+		if framing == "recv_until" {
+			if strings.TrimSpace(ex.Until) == "" {
+				return fmt.Errorf("tcp_session exchange %d recv_until requires non-empty until", i)
+			}
+			if len([]rune(ex.Until)) > 256 {
+				return fmt.Errorf("tcp_session exchange %d until exceeds 256 characters", i)
+			}
+			if _, err := compileUntilMatcher(ex.Until); err != nil {
+				return fmt.Errorf("tcp_session exchange %d until is invalid: %w", i, err)
+			}
+			if ex.MaxWaitMS < 0 {
+				ex.MaxWaitMS = 0
+			}
+			if ex.MaxWaitMS == 0 {
+				ex.MaxWaitMS = 1500
+			}
+			if ex.MaxWaitMS > 60000 {
+				ex.MaxWaitMS = 60000
+			}
+		}
 	}
 	return nil
+}
+
+type untilMatcher struct {
+	literal []byte
+	re      *regexp.Regexp
+}
+
+func compileUntilMatcher(expr string) (*untilMatcher, error) {
+	if len(expr) >= 2 && strings.HasPrefix(expr, "/") && strings.HasSuffix(expr, "/") {
+		re, err := regexp.Compile(expr[1 : len(expr)-1])
+		if err != nil {
+			return nil, fmt.Errorf("invalid until regex: %w", err)
+		}
+		return &untilMatcher{re: re}, nil
+	}
+	return &untilMatcher{literal: []byte(expr)}, nil
+}
+
+func (m *untilMatcher) matched(data []byte) bool {
+	if m.re != nil {
+		return m.re.Match(data)
+	}
+	return bytes.Contains(data, m.literal)
 }
 
 func httpProbeScope(rawURL string) (db.ApprovedScopeEntry, error) {
@@ -336,8 +475,8 @@ func sessionScopeEntries(p plan) ([]db.ApprovedScopeEntry, error) {
 	switch p.Action {
 	case "http_session":
 		entries := []db.ApprovedScopeEntry{}
-		for _, raw := range p.Urls {
-			e, err := httpProbeScope(raw)
+		for _, req := range p.Urls {
+			e, err := httpProbeScope(req.URL)
 			if err != nil {
 				return nil, err
 			}
@@ -416,7 +555,7 @@ func scopeStrings(scope []db.ApprovedScopeEntry) []string {
 
 // executeHTTPSession performs bounded HTTP requests with a shared cookie jar,
 // following redirects within the session limits.
-func executeHTTPSession(ctx context.Context, p plan) (string, error) {
+func executeHTTPSession(ctx context.Context, p plan, scope []db.ApprovedScopeEntry, dir string) (string, error) {
 	if err := normalizeHTTPSessionPlan(&p); err != nil {
 		return "", err
 	}
@@ -424,54 +563,69 @@ func executeHTTPSession(ctx context.Context, p plan) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	origins := []string{}
+	if strings.TrimSpace(dir) != "" {
+		st, lerr := loadSessionState(dir)
+		if lerr != nil {
+			return "", lerr
+		}
+		origins = append(origins, seedJarFromState(jar, st)...)
+	}
 	client := &http.Client{
 		Timeout: 15 * time.Second,
 		Jar:     jar,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return errors.New("too many redirects")
+			if verr := checkRedirectScope(req, via, 5, scope); verr != nil {
+				return verr
 			}
-			_, verr := validateProbeURL(req.URL.String())
-			return verr
+			if origin, u := originOf(req.URL.String()); u != nil {
+				origins = append(origins, origin)
+			}
+			return nil
 		},
 	}
 	var b strings.Builder
 	successes := 0
-	for i, raw := range p.Urls {
+	for i, reqPlan := range p.Urls {
+		raw := reqPlan.URL
+		method := reqPlan.Method
+		if origin, u := originOf(raw); u != nil {
+			origins = append(origins, origin)
+		}
 		if b.Len() >= MaxOutputBytes {
 			b.WriteString("[http_session output truncated]\n")
 			break
 		}
 		var reader io.Reader
-		if p.Body != "" {
-			reader = bytes.NewReader([]byte(p.Body))
+		if reqPlan.Body != "" {
+			reader = bytes.NewReader([]byte(reqPlan.Body))
 		}
 		reqctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		req, rerr := http.NewRequestWithContext(reqctx, p.Method, raw, reader)
+		req, rerr := http.NewRequestWithContext(reqctx, method, raw, reader)
 		if rerr != nil {
 			cancel()
-			fmt.Fprintf(&b, "[request %d] %s %s failed: %v\n", i+1, p.Method, raw, rerr)
+			fmt.Fprintf(&b, "[request %d] %s %s failed: %v\n", i+1, method, raw, rerr)
 			continue
 		}
 		req.Header.Set("User-Agent", "Flagstone-CTF/2.0")
-		for k, v := range p.Headers {
+		for k, v := range reqPlan.Headers {
 			req.Header.Set(k, v)
 		}
 		resp, derr := client.Do(req)
 		if derr != nil {
 			cancel()
-			fmt.Fprintf(&b, "[request %d] %s %s failed: %v\n", i+1, p.Method, raw, derr)
+			fmt.Fprintf(&b, "[request %d] %s %s failed: %v\n", i+1, method, raw, derr)
 			continue
 		}
 		rawBody, berr := io.ReadAll(io.LimitReader(resp.Body, maxSessionRespBytes))
 		_ = resp.Body.Close()
 		cancel()
 		if berr != nil {
-			fmt.Fprintf(&b, "[request %d] %s %s body read failed: %v\n", i+1, p.Method, raw, berr)
+			fmt.Fprintf(&b, "[request %d] %s %s body read failed: %v\n", i+1, method, raw, berr)
 			continue
 		}
 		successes++
-		fmt.Fprintf(&b, "[request %d] %s %s -> HTTP %d %s\n", i+1, p.Method, raw, resp.StatusCode, resp.Status)
+		fmt.Fprintf(&b, "[request %d] %s %s -> HTTP %d %s\n", i+1, method, raw, resp.StatusCode, resp.Status)
 		if cl := resp.Header.Get("Location"); cl != "" {
 			fmt.Fprintf(&b, "Location: %s\n", cl)
 		}
@@ -486,10 +640,47 @@ func executeHTTPSession(ctx context.Context, p plan) (string, error) {
 			fmt.Fprintf(&b, "[response truncated at %d bytes]\n", maxSessionRespBytes)
 		}
 	}
+	if strings.TrimSpace(dir) != "" {
+		if _, serr := saveSessionState(dir, jar, origins); serr != nil {
+			return b.String(), fmt.Errorf("save session state: %w", serr)
+		}
+	}
 	if successes == 0 {
 		return b.String(), fmt.Errorf("all %d http_session request(s) failed", len(p.Urls))
 	}
 	return b.String(), nil
+}
+
+// readUntilBounded reads from conn until the literal/regex terminator appears,
+// the byte limit is reached, or the read deadline elapses.
+func readUntilBounded(conn net.Conn, limit int, until string, deadline time.Time) ([]byte, error) {
+	matcher, err := compileUntilMatcher(until)
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 || limit > MaxTCPProbeBytes {
+		limit = MaxTCPProbeBytes
+	}
+	buf := make([]byte, 0, 512)
+	chunk := make([]byte, 512)
+	_ = conn.SetReadDeadline(deadline)
+	for len(buf) < limit {
+		want := len(chunk)
+		if remaining := limit - len(buf); remaining < want {
+			want = remaining
+		}
+		n, rerr := conn.Read(chunk[:want])
+		if n > 0 {
+			buf = append(buf, chunk[:n]...)
+			if matcher.matched(buf) {
+				return buf, nil
+			}
+		}
+		if rerr != nil {
+			return buf, rerr
+		}
+	}
+	return buf, nil
 }
 
 func readLineBounded(conn net.Conn, limit int) ([]byte, error) {
@@ -542,9 +733,12 @@ func executeTCPSession(ctx context.Context, p plan) (string, error) {
 			}
 		}
 		wait := time.Duration(ex.WaitMS) * time.Millisecond
+		if p.Framing == "recv_until" && ex.MaxWaitMS > 0 {
+			wait = time.Duration(ex.MaxWaitMS) * time.Millisecond
+		}
 		if wait <= 0 {
 			switch p.Framing {
-			case "line", "length4":
+			case "line", "length4", "recv_until":
 				wait = 1500 * time.Millisecond
 			default:
 				wait = 400 * time.Millisecond
@@ -557,12 +751,15 @@ func executeTCPSession(ctx context.Context, p plan) (string, error) {
 		if limit > MaxTCPProbeBytes {
 			limit = MaxTCPProbeBytes
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(wait))
+		deadline := time.Now().Add(wait)
+		_ = conn.SetReadDeadline(deadline)
 		var raw []byte
 		var rerr error
 		switch p.Framing {
 		case "line":
 			raw, rerr = readLineBounded(conn, limit)
+		case "recv_until":
+			raw, rerr = readUntilBounded(conn, limit, ex.Until, deadline)
 		case "length4":
 			var hdr [4]byte
 			if _, rerr = io.ReadFull(conn, hdr[:]); rerr == nil {

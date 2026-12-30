@@ -4,6 +4,7 @@ import * as React from "react";
 import Link from "next/link";
 
 import {
+  Activity,
   ArrowLeft,
   ArrowRight,
   Globe,
@@ -13,6 +14,7 @@ import {
   Plus,
   RefreshCw,
   RotateCw,
+  Square,
   Trash2,
 } from "lucide-react";
 
@@ -33,11 +35,13 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Textarea } from "@/components/ui/textarea";
 import { useAsyncData } from "@/hooks/use-async-data";
 import {
   api,
   notifyRefresh,
   type Platform,
+  type PlatformCampaign,
   type PlatformChallenge,
   type PlatformPage,
 } from "@/lib/api";
@@ -54,8 +58,32 @@ interface PlatformForm {
   auto_solve: boolean;
   auto_submit: boolean;
   flag_regex: string;
+  config: string;
   reconnect: boolean;
 }
+
+const CUSTOM_CONFIG_TEMPLATE = `{
+  "login_path": "/login",
+  "login_method": "form",
+  "username_field": "username",
+  "password_field": "password",
+  "challenges_path": "/api/challenges",
+  "id_field": "id",
+  "title_field": "title",
+  "category_field": "category",
+  "description_field": "description",
+  "files_field": "files",
+  "solved_field": "solved",
+  "challenge_detail_path": "/api/challenges/{id}",
+  "submit_path": "/api/challenges/{id}/submit",
+  "submit_method": "POST",
+  "submit_format": "json",
+  "submit_id_field": "challenge_id",
+  "submit_flag_field": "flag",
+  "submit_success_field": "success"
+}`;
+
+const CAMPAIGN_ACTIVE = new Set(["queued", "running", "waiting_approval"]);
 
 const EMPTY_FORM: PlatformForm = {
   name: "",
@@ -68,6 +96,7 @@ const EMPTY_FORM: PlatformForm = {
   auto_solve: false,
   auto_submit: true,
   flag_regex: "",
+  config: "",
   reconnect: false,
 };
 
@@ -75,6 +104,8 @@ export default function PlatformsPage() {
   const { data: listData, loading, error, reload } = useAsyncData(() => api.listPlatforms());
 
   const [selectedId, setSelectedId] = React.useState<number | null>(null);
+  const [batchLimit, setBatchLimit] = React.useState("1");
+  const [batchMax, setBatchMax] = React.useState(3);
   const [platform, setPlatform] = React.useState<Platform | null>(null);
   const [challenges, setChallenges] = React.useState<PlatformChallenge[]>([]);
   const [detailLoading, setDetailLoading] = React.useState(false);
@@ -93,6 +124,12 @@ export default function PlatformsPage() {
   const [form, setForm] = React.useState<PlatformForm>(EMPTY_FORM);
   const [formError, setFormError] = React.useState("");
   const [saving, setSaving] = React.useState(false);
+
+  const [campaigns, setCampaigns] = React.useState<PlatformCampaign[]>([]);
+  const [campaignSteps, setCampaignSteps] = React.useState("12");
+  const [campaignAttempts, setCampaignAttempts] = React.useState("2");
+  const [campaignError, setCampaignError] = React.useState("");
+  const [campaignLoading, setCampaignLoading] = React.useState(false);
 
   const platforms = listData?.platforms ?? [];
   const isTokenMode = form.kind === "rctf" || form.auth_mode === "token";
@@ -145,6 +182,35 @@ export default function PlatformsPage() {
     }
   }, []);
 
+  const loadCampaigns = React.useCallback(async (id: number, silent = false) => {
+    if (!silent) setCampaignLoading(true);
+    setCampaignError("");
+    try {
+      const res = await api.listCampaigns(id);
+      setCampaigns(res.campaigns ?? []);
+    } catch (err) {
+      setCampaignError(err instanceof Error ? err.message : "Failed to load campaigns.");
+    } finally {
+      if (!silent) setCampaignLoading(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    setCampaigns([]);
+    setCampaignError("");
+    if (selectedId !== null) void loadCampaigns(selectedId);
+  }, [selectedId, loadCampaigns]);
+
+  const hasActiveCampaign = campaigns.some((c) => CAMPAIGN_ACTIVE.has(c.status));
+
+  React.useEffect(() => {
+    if (selectedId === null || !hasActiveCampaign) return;
+    const timer = window.setInterval(() => {
+      void loadCampaigns(selectedId, true);
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [selectedId, hasActiveCampaign, loadCampaigns]);
+
   React.useEffect(() => {
     if (selectedId !== null && platform && platform.has_session) {
       void loadPage(selectedId, "/challenges");
@@ -157,7 +223,10 @@ export default function PlatformsPage() {
   }
 
   async function refreshAll() {
-    if (selectedId !== null) await loadDetail(selectedId, true);
+    if (selectedId !== null) {
+      await loadDetail(selectedId, true);
+      await loadCampaigns(selectedId, true);
+    }
     await reload(true);
   }
 
@@ -181,6 +250,7 @@ export default function PlatformsPage() {
       auto_solve: p.auto_solve,
       auto_submit: p.auto_submit,
       flag_regex: p.flag_regex,
+      config: p.kind === "custom" && p.config ? JSON.stringify(p.config, null, 2) : "",
       reconnect: false,
     });
     setFormError("");
@@ -194,6 +264,21 @@ export default function PlatformsPage() {
     try {
       const kind = form.kind;
       const auth_mode = kind === "rctf" ? "token" : form.auth_mode;
+      let config: Record<string, unknown> | undefined;
+      if (kind === "custom") {
+        const raw = form.config.trim();
+        if (!raw) throw new Error("Custom platform adapter config JSON is required.");
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(raw);
+        } catch (err) {
+          throw new Error(`Adapter config is not valid JSON: ${err instanceof Error ? err.message : "parse error"}`);
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("Adapter config must be a JSON object.");
+        }
+        config = parsed as Record<string, unknown>;
+      }
       const payload = {
         name: form.name,
         kind,
@@ -205,6 +290,7 @@ export default function PlatformsPage() {
         auto_solve: form.auto_solve,
         auto_submit: form.auto_submit,
         flag_regex: form.flag_regex,
+        config,
         reconnect: editing ? form.reconnect || Boolean(form.password || form.api_token) : false,
       };
       let targetId: number | null = editing ? editing.id : null;
@@ -289,9 +375,30 @@ export default function PlatformsPage() {
     });
   }
 
+  React.useEffect(() => {
+    let alive = true;
+    api
+      .getSettings()
+      .then((s) => {
+        if (!alive) return;
+        const max = Math.min(10, Math.max(1, s.solve_batch_limit ?? 3));
+        setBatchMax(max);
+        setBatchLimit((cur) => String(Math.min(max, Math.max(1, Number(cur) || 1))));
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
+
   async function solveBatch(p: Platform) {
+    const n = Number(batchLimit);
+    if (!Number.isInteger(n) || n < 1 || n > batchMax) {
+      setActionNote(`Batch limit must be 1-${batchMax}.`);
+      return;
+    }
     await runAction("batch", async () => {
-      const res = await api.solvePlatformBatch(p.id, { limit: 1, max_steps: 12 });
+      const res = await api.solvePlatformBatch(p.id, { limit: n, max_steps: 12 });
       await refreshAll();
       if (res.started === 0) {
         setActionNote("No unsolved, not-yet-imported challenge was found. Sync and inspect the list.");
@@ -303,6 +410,36 @@ export default function PlatformsPage() {
             : "Batch import finished; inspect the results.",
         );
       }
+    });
+  }
+
+  async function startCampaign(p: Platform) {
+    const steps = Number(campaignSteps);
+    const attempts = Number(campaignAttempts);
+    if (!Number.isInteger(steps) || steps < 1 || steps > 50) {
+      setActionError("Campaign max steps must be an integer from 1 to 50.");
+      return;
+    }
+    if (!Number.isInteger(attempts) || attempts < 1 || attempts > 5) {
+      setActionError("Campaign max attempts must be an integer from 1 to 5.");
+      return;
+    }
+    await runAction("campaign", async () => {
+      const res = await api.startCampaign(p.id, { max_steps: steps, max_attempts: attempts });
+      setCampaigns((prev) => [res.campaign, ...prev.filter((c) => c.id !== res.campaign.id)]);
+      setActionNote(
+        `Started autonomous campaign #${res.campaign.id}. It will import and work through unsolved challenges, verify flags on the platform, and draft a finding for every recovered flag.`,
+      );
+      await loadCampaigns(p.id, true);
+    });
+  }
+
+  async function cancelCampaign(p: Platform, c: PlatformCampaign) {
+    await runAction(`cancel-campaign-${c.id}`, async () => {
+      const res = await api.cancelCampaign(c.id);
+      setCampaigns((prev) => prev.map((item) => (item.id === c.id ? { ...item, ...res.campaign } : item)));
+      setActionNote(`Campaign #${c.id} is ${res.campaign.status.replaceAll("_", " ")}.`);
+      await loadCampaigns(p.id, true);
     });
   }
 
@@ -331,7 +468,7 @@ export default function PlatformsPage() {
         <EmptyState
           icon={<Globe className="size-5" />}
           title="No CTF platforms connected"
-          description="Add a CTFd or rCTF platform with your username/password, API token, or team token. Flagstone logs in from the server, keeps the session encrypted, and uses it to list and import challenges."
+          description="Connect CTFd, rCTF, or any other HTTP platform through the configurable custom adapter. Flagstone logs in from the server, keeps the credential and session encrypted, and uses the session to list, import, and autonomously solve challenges."
           action={
             <Button size="sm" onClick={openCreate}>
               <Plus /> Connect platform
@@ -449,6 +586,146 @@ export default function PlatformsPage() {
                 </Card>
 
                 <Card>
+                  <CardHeader className="gap-3">
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+                      <div className="space-y-1">
+                        <CardTitle className="flex items-center gap-2 text-base">
+                          <Activity className="size-4" /> Autonomous campaign
+                        </CardTitle>
+                        <CardDescription>
+                          Take control of this platform: sync every unsolved challenge, import it, run the solver until a
+                          flag is recovered, verify the flag on the platform, and auto-draft a finding report. One
+                          campaign runs per platform at a time, and every result is shown honestly below.
+                        </CardDescription>
+                      </div>
+                      <div className="flex shrink-0 flex-wrap items-end gap-2">
+                        <div className="space-y-1">
+                          <Label htmlFor="campaign-steps" className="text-xs">
+                            Max steps / run
+                          </Label>
+                          <Input
+                            id="campaign-steps"
+                            type="number"
+                            min={1}
+                            max={50}
+                            value={campaignSteps}
+                            onChange={(e) => setCampaignSteps(e.target.value)}
+                            className="h-8 w-24"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <Label htmlFor="campaign-attempts" className="text-xs">
+                            Attempts
+                          </Label>
+                          <Input
+                            id="campaign-attempts"
+                            type="number"
+                            min={1}
+                            max={5}
+                            value={campaignAttempts}
+                            onChange={(e) => setCampaignAttempts(e.target.value)}
+                            className="h-8 w-20"
+                          />
+                        </div>
+                        <Button
+                          size="sm"
+                          onClick={() => startCampaign(platform)}
+                          disabled={busyAction !== "" || hasActiveCampaign}
+                          title={hasActiveCampaign ? "Finish or cancel the active campaign first" : undefined}
+                        >
+                          <Play /> {busyAction === "campaign" ? "Starting…" : "Start campaign"}
+                        </Button>
+                      </div>
+                    </div>
+                  </CardHeader>
+                  <CardContent className="space-y-3">
+                    {campaignError ? (
+                      <ErrorAlert message={campaignError} onRetry={() => loadCampaigns(platform.id)} />
+                    ) : null}
+                    {campaigns.length === 0 ? (
+                      <p className="rounded-lg border border-dashed px-3 py-4 text-muted-foreground text-sm">
+                        {campaignLoading
+                          ? "Loading campaigns…"
+                          : "No campaign yet. Start one to autonomously solve all currently unsolved challenges on this platform."}
+                      </p>
+                    ) : (
+                      <div className="space-y-2">
+                        {campaigns.map((c) => {
+                          const active = CAMPAIGN_ACTIVE.has(c.status);
+                          return (
+                            <div key={c.id} className="rounded-lg border px-3 py-2.5">
+                              <div className="flex flex-wrap items-start justify-between gap-2">
+                                <div className="min-w-0 space-y-1">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <p className="font-medium text-sm">Campaign #{c.id}</p>
+                                    <StatusBadge value={c.status} />
+                                    <Badge variant="outline" className="text-[10px]">
+                                      {c.solved}/{c.total} solved
+                                    </Badge>
+                                    {c.failed > 0 ? (
+                                      <Badge variant="outline" className="border-red-500/30 text-[10px] text-red-700 dark:text-red-300">
+                                        {c.failed} failed
+                                      </Badge>
+                                    ) : null}
+                                    {c.skipped > 0 ? (
+                                      <Badge variant="outline" className="text-[10px]">
+                                        {c.skipped} skipped
+                                      </Badge>
+                                    ) : null}
+                                  </div>
+                                  <p className="text-muted-foreground text-xs">
+                                    {c.max_steps} steps/run · {c.max_attempts} attempt{c.max_attempts === 1 ? "" : "s"} ·
+                                    created {fmtTime(c.created_at)}
+                                    {c.finished_at ? ` · finished ${fmtTime(c.finished_at)}` : ""}
+                                  </p>
+                                  {active && (c.current_title || c.current_remote_id) ? (
+                                    <p className="text-xs">
+                                      Current: <span className="font-medium">{c.current_title || c.current_remote_id}</span>
+                                      {c.current_challenge_id ? (
+                                        <Link
+                                          href={`/challenges/?id=${c.current_challenge_id}`}
+                                          className="text-primary ml-2 underline-offset-2 hover:underline"
+                                        >
+                                          challenge #{c.current_challenge_id}
+                                        </Link>
+                                      ) : null}
+                                      {c.current_run_id ? (
+                                        <Link
+                                          href={`/solver/?run=${c.current_run_id}`}
+                                          className="text-primary ml-2 underline-offset-2 hover:underline"
+                                        >
+                                          run #{c.current_run_id}
+                                        </Link>
+                                      ) : null}
+                                    </p>
+                                  ) : null}
+                                  {c.error ? <p className="text-destructive text-xs">{c.error}</p> : null}
+                                </div>
+                                {active ? (
+                                  <Button
+                                    size="xs"
+                                    variant="outline"
+                                    onClick={() => cancelCampaign(platform, c)}
+                                    disabled={busyAction !== ""}
+                                  >
+                                    <Square /> {busyAction === `cancel-campaign-${c.id}` ? "Cancelling…" : "Cancel"}
+                                  </Button>
+                                ) : null}
+                              </div>
+                              {c.summary ? (
+                                <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap rounded-md bg-muted/40 p-2 font-mono text-[11px]">
+                                  {c.summary}
+                                </pre>
+                              ) : null}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </CardContent>
+                </Card>
+
+                <Card>
                   <CardHeader>
                     <CardTitle className="text-base">Session browser</CardTitle>
                     <CardDescription>
@@ -557,9 +834,25 @@ export default function PlatformsPage() {
                         platform when remote verification is enabled.
                       </CardDescription>
                     </div>
-                    <Button size="sm" variant="outline" onClick={() => solveBatch(platform)} disabled={busyAction !== ""}>
-                      <Play /> {busyAction === "batch" ? "Solving…" : "Solve next unsolved"}
-                    </Button>
+                    <div className="flex flex-wrap items-end gap-2">
+                      <div className="space-y-1">
+                        <Label htmlFor="batch-limit" className="text-xs">
+                          Batch limit (1–{batchMax})
+                        </Label>
+                        <Input
+                          id="batch-limit"
+                          type="number"
+                          min={1}
+                          max={batchMax}
+                          value={batchLimit}
+                          onChange={(e) => setBatchLimit(e.target.value)}
+                          className="h-8 w-20"
+                        />
+                      </div>
+                      <Button size="sm" variant="outline" onClick={() => solveBatch(platform)} disabled={busyAction !== ""}>
+                        <Play /> {busyAction === "batch" ? "Solving…" : "Solve next unsolved"}
+                      </Button>
+                    </div>
                   </CardHeader>
                   <CardContent>
                     {challenges.length === 0 ? (
@@ -657,7 +950,12 @@ export default function PlatformsPage() {
                 <Select
                   value={form.kind}
                   onValueChange={(v) =>
-                    setForm({ ...form, kind: v, auth_mode: v === "rctf" ? "token" : form.auth_mode })
+                    setForm({
+                      ...form,
+                      kind: v,
+                      auth_mode: v === "rctf" ? "token" : form.auth_mode,
+                      config: v === "custom" && !form.config.trim() ? CUSTOM_CONFIG_TEMPLATE : form.config,
+                    })
                   }
                 >
                   <SelectTrigger id="pf-kind" className="w-full">
@@ -666,6 +964,7 @@ export default function PlatformsPage() {
                   <SelectContent>
                     <SelectItem value="ctfd">CTFd</SelectItem>
                     <SelectItem value="rctf">rCTF</SelectItem>
+                    <SelectItem value="custom">Custom / other HTTP platform</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -680,6 +979,34 @@ export default function PlatformsPage() {
                   required
                 />
               </div>
+              {form.kind === "custom" ? (
+                <div className="space-y-1.5 sm:col-span-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <Label htmlFor="pf-config">Adapter config (JSON)</Label>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => setForm({ ...form, config: CUSTOM_CONFIG_TEMPLATE })}
+                    >
+                      Load example
+                    </Button>
+                  </div>
+                  <Textarea
+                    id="pf-config"
+                    value={form.config}
+                    onChange={(e) => setForm({ ...form, config: e.target.value })}
+                    placeholder={CUSTOM_CONFIG_TEMPLATE}
+                    className="min-h-[220px] font-mono text-xs"
+                    spellCheck={false}
+                  />
+                  <p className="text-muted-foreground text-xs">
+                    Describes the login endpoint (form or JSON, with optional CSRF and extra fields), the JSON
+                    challenge list/detail, and the flag-submit endpoint. Paths are relative to the base URL; the
+                    password/token stays in the separate credential field and is encrypted on the server.
+                  </p>
+                </div>
+              ) : null}
               <div className="space-y-1.5">
                 <Label htmlFor="pf-auth">Login method</Label>
                 <Select

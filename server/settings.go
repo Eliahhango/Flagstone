@@ -14,11 +14,15 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-const settingDefaultMaxSteps = "solver.max_steps"
+const (
+	settingDefaultMaxSteps = "solver.max_steps"
+	settingSolveBatchLimit = "solver.solve_batch_limit"
+)
 
 type settingsResponse struct {
 	DefaultMaxSteps int    `json:"default_max_steps"`
 	MaxStepsLimit   int    `json:"max_steps_limit"`
+	SolveBatchLimit int    `json:"solve_batch_limit"`
 	WorkspaceRoot   string `json:"workspace_root"`
 	ListenAddr      string `json:"listen_addr"`
 	MaxBodyBytes    int64  `json:"max_body_bytes"`
@@ -34,6 +38,7 @@ func (s *Server) buildSettings(r *http.Request) (settingsResponse, error) {
 	resp := settingsResponse{
 		DefaultMaxSteps: s.solver.DefaultMaxSteps(),
 		MaxStepsLimit:   s.solver.StepsLimit(),
+		SolveBatchLimit: s.effectiveSolveBatchLimit(r.Context()),
 		WorkspaceRoot:   s.cfg.WorkspaceRoot,
 		ListenAddr:      s.cfg.ListenAddr,
 		MaxBodyBytes:    s.cfg.MaxBodyBytes,
@@ -57,6 +62,24 @@ func (s *Server) buildSettings(r *http.Request) (settingsResponse, error) {
 	return resp, nil
 }
 
+// effectiveSolveBatchLimit returns the configured solve-batch ceiling, with a
+// persisted settings override when present.
+func (s *Server) effectiveSolveBatchLimit(ctx context.Context) int {
+	limit := s.cfg.SolveBatchLimit
+	if limit <= 0 {
+		limit = 3
+	}
+	if limit > 10 {
+		limit = 10
+	}
+	if raw, ok, err := s.store.GetSetting(ctx, settingSolveBatchLimit); err == nil && ok {
+		if n, perr := strconv.Atoi(strings.TrimSpace(raw)); perr == nil && n >= 1 && n <= 10 {
+			limit = n
+		}
+	}
+	return limit
+}
+
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	resp, err := s.buildSettings(r)
 	if err != nil {
@@ -69,28 +92,43 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		DefaultMaxSteps *int `json:"default_max_steps"`
+		SolveBatchLimit *int `json:"solve_batch_limit"`
 	}
 	if err := decodeJSON(w, r, s.cfg.MaxBodyBytes, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if req.DefaultMaxSteps == nil {
+	if req.DefaultMaxSteps == nil && req.SolveBatchLimit == nil {
 		writeErr(w, http.StatusBadRequest, "no fields to update")
 		return
 	}
-	if *req.DefaultMaxSteps < 1 || *req.DefaultMaxSteps > s.solver.StepsLimit() {
-		writeErr(w, http.StatusBadRequest, fmt.Sprintf("default_max_steps must be 1-%d", s.solver.StepsLimit()))
-		return
+	audit := map[string]any{}
+	if req.DefaultMaxSteps != nil {
+		if *req.DefaultMaxSteps < 1 || *req.DefaultMaxSteps > s.solver.StepsLimit() {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("default_max_steps must be 1-%d", s.solver.StepsLimit()))
+			return
+		}
+		if err := s.store.SetSetting(r.Context(), settingDefaultMaxSteps, strconv.Itoa(*req.DefaultMaxSteps)); err != nil {
+			writeErr(w, http.StatusInternalServerError, "save settings failed")
+			return
+		}
+		s.solver.SetDefaultMaxSteps(*req.DefaultMaxSteps)
+		audit["default_max_steps"] = *req.DefaultMaxSteps
+		logbuf.Infof("settings", "updated default_max_steps=%d", *req.DefaultMaxSteps)
 	}
-	if err := s.store.SetSetting(r.Context(), settingDefaultMaxSteps, strconv.Itoa(*req.DefaultMaxSteps)); err != nil {
-		writeErr(w, http.StatusInternalServerError, "save settings failed")
-		return
+	if req.SolveBatchLimit != nil {
+		if *req.SolveBatchLimit < 1 || *req.SolveBatchLimit > 10 {
+			writeErr(w, http.StatusBadRequest, "solve_batch_limit must be 1-10")
+			return
+		}
+		if err := s.store.SetSetting(r.Context(), settingSolveBatchLimit, strconv.Itoa(*req.SolveBatchLimit)); err != nil {
+			writeErr(w, http.StatusInternalServerError, "save settings failed")
+			return
+		}
+		audit["solve_batch_limit"] = *req.SolveBatchLimit
+		logbuf.Infof("settings", "updated solve_batch_limit=%d", *req.SolveBatchLimit)
 	}
-	s.solver.SetDefaultMaxSteps(*req.DefaultMaxSteps)
-	_, _ = s.store.AppendAudit(r.Context(), authSubject, "settings.update", nil, "settings", map[string]any{
-		"default_max_steps": *req.DefaultMaxSteps,
-	})
-	logbuf.Infof("settings", "updated default_max_steps=%d", *req.DefaultMaxSteps)
+	_, _ = s.store.AppendAudit(r.Context(), authSubject, "settings.update", nil, "settings", audit)
 	resp, err := s.buildSettings(r)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "load settings failed")

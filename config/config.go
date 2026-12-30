@@ -27,6 +27,9 @@ type Config struct {
 	CompletionTokens int    `json:"completion_tokens"`
 	ResumeStepDelta  int    `json:"resume_step_delta"`
 	SkillsDir        string `json:"skills_dir"`
+	EgressProxy      string `json:"egress_proxy"`
+	SolveBatchLimit  int    `json:"solve_batch_limit"`
+	PromptBudget     int    `json:"prompt_budget"`
 }
 
 // Path returns the config file path: FLAGSTONE_CONFIG > base_dir/config.json.
@@ -101,6 +104,19 @@ func Load() (Config, error) {
 	if v := strings.TrimSpace(os.Getenv("FLAGSTONE_SKILLS_DIR")); v != "" {
 		cfg.SkillsDir = v
 	}
+	if v := strings.TrimSpace(os.Getenv("FLAGSTONE_EGRESS_PROXY")); v != "" {
+		cfg.EgressProxy = v
+	}
+	if v := strings.TrimSpace(os.Getenv("FLAGSTONE_SOLVE_BATCH_LIMIT")); v != "" {
+		if n, perr := strconv.Atoi(v); perr == nil && n > 0 {
+			cfg.SolveBatchLimit = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("FLAGSTONE_PROMPT_BUDGET")); v != "" {
+		if n, perr := strconv.Atoi(v); perr == nil && n > 0 {
+			cfg.PromptBudget = n
+		}
+	}
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = "127.0.0.1:8791"
 	}
@@ -142,6 +158,22 @@ func Load() (Config, error) {
 	}
 	if cfg.ResumeStepDelta < 1 {
 		cfg.ResumeStepDelta = 1
+	}
+	cfg.EgressProxy = strings.ToLower(strings.TrimSpace(cfg.EgressProxy))
+	if cfg.EgressProxy == "" {
+		cfg.EgressProxy = "service-only"
+	}
+	if cfg.EgressProxy != "always" && cfg.EgressProxy != "service-only" && cfg.EgressProxy != "never" {
+		return Config{}, fmt.Errorf("FLAGSTONE_EGRESS_PROXY must be always, service-only, or never")
+	}
+	if cfg.SolveBatchLimit <= 0 {
+		cfg.SolveBatchLimit = 3
+	}
+	if cfg.SolveBatchLimit > 10 {
+		cfg.SolveBatchLimit = 10
+	}
+	if cfg.PromptBudget < 0 {
+		cfg.PromptBudget = 0
 	}
 	if cfg.SkillsDir == "" {
 		cfg.SkillsDir = filepath.Join(cfg.BaseDir, "skills")
