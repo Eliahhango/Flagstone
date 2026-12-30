@@ -1,0 +1,262 @@
+// Command build_skills converts vendored CTF skill packs under skills/vendor
+// into flat markdown playbooks under skills/<category>.md.
+//
+// Run from the repo root: go run ./scripts/build_skills.go
+// Each output playbook is self-contained markdown with source headers so
+// provenance stays auditable.
+package main
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+)
+
+type category struct {
+	name     string
+	patterns []string
+}
+
+var categories = []category{
+	{"web", []string{
+		"naravid19-claude-ctf-skills/skills/ctf-web/*.md",
+		"not-narleeek-ctf-skills/skills/ctf-web/*.md",
+		"ljagiello-ctf-skills/ctf-web/*.md",
+		"Salman0x01-ctf-ai-agent-skills/instructions/web/*.md",
+	}},
+	{"pwn", []string{
+		"naravid19-claude-ctf-skills/skills/ctf-pwn/*.md",
+		"not-narleeek-ctf-skills/skills/ctf-pwn/*.md",
+		"ljagiello-ctf-skills/ctf-pwn/*.md",
+		"Salman0x01-ctf-ai-agent-skills/instructions/binary-exploitation/*.md",
+	}},
+	{"rev", []string{
+		"naravid19-claude-ctf-skills/skills/ctf-reverse/*.md",
+		"not-narleeek-ctf-skills/skills/ctf-reverse/*.md",
+		"ljagiello-ctf-skills/ctf-reverse/*.md",
+		"Salman0x01-ctf-ai-agent-skills/instructions/reverse-engineering/*.md",
+	}},
+	{"crypto", []string{
+		"naravid19-claude-ctf-skills/skills/ctf-crypto/*.md",
+		"not-narleeek-ctf-skills/skills/ctf-crypto/*.md",
+		"ljagiello-ctf-skills/ctf-crypto/*.md",
+		"Salman0x01-ctf-ai-agent-skills/instructions/crypto/*.md",
+	}},
+	{"forensics", []string{
+		"naravid19-claude-ctf-skills/skills/ctf-forensics/*.md",
+		"not-narleeek-ctf-skills/skills/ctf-forensics/*.md",
+		"ljagiello-ctf-skills/ctf-forensics/*.md",
+		"Salman0x01-ctf-ai-agent-skills/instructions/forensics-dfir/*.md",
+	}},
+	{"misc", []string{
+		"naravid19-claude-ctf-skills/skills/ctf-misc/*.md",
+		"not-narleeek-ctf-skills/skills/ctf-misc/*.md",
+		"ljagiello-ctf-skills/ctf-misc/*.md",
+		"Salman0x01-ctf-ai-agent-skills/instructions/stego-osint-misc/*.md",
+	}},
+	{"ai-ml", []string{
+		"naravid19-claude-ctf-skills/skills/ctf-ai-ml/*.md",
+		"not-narleeek-ctf-skills/skills/ctf-ai-ml/*.md",
+		"ljagiello-ctf-skills/ctf-ai-ml/*.md",
+	}},
+	{"malware", []string{
+		"naravid19-claude-ctf-skills/skills/ctf-malware/*.md",
+		"not-narleeek-ctf-skills/skills/ctf-malware/*.md",
+		"ljagiello-ctf-skills/ctf-malware/*.md",
+		"Salman0x01-ctf-ai-agent-skills/instructions/malware-analysis/*.md",
+	}},
+	{"dfir", []string{
+		"naravid19-claude-ctf-skills/skills/ctf-forensics/*dfir*.md",
+		"naravid19-claude-ctf-skills/skills/ctf-forensics/*memory*.md",
+		"Salman0x01-ctf-ai-agent-skills/instructions/forensics-dfir/*.md",
+		"Salman0x01-ctf-ai-agent-skills/instructions/host-linux/*.md",
+		"Salman0x01-ctf-ai-agent-skills/instructions/host-windows/*.md",
+	}},
+	{"privesc", []string{
+		"Salman0x01-ctf-ai-agent-skills/instructions/host-linux/*.md",
+		"Salman0x01-ctf-ai-agent-skills/instructions/host-windows/*.md",
+		"Salman0x01-ctf-ai-agent-skills/instructions/access-pivoting/*.md",
+	}},
+	{"ad", []string{
+		"Salman0x01-ctf-ai-agent-skills/instructions/active-directory/*.md",
+	}},
+	{"osint", []string{
+		"naravid19-claude-ctf-skills/skills/ctf-osint/*.md",
+		"not-narleeek-ctf-skills/skills/ctf-osint/*.md",
+		"ljagiello-ctf-skills/ctf-osint/*.md",
+	}},
+	{"jail-sandbox", []string{
+		"naravid19-claude-ctf-skills/skills/ctf-pwn/sandbox-escape.md",
+		"naravid19-claude-ctf-skills/skills/ctf-misc/*jail*.md",
+		"naravid19-claude-ctf-skills/skills/ctf-misc/*sandbox*.md",
+		"naravid19-claude-ctf-skills/skills/ctf-misc/*pyjail*.md",
+	}},
+}
+
+// Source files that are AGENT/SKILL wrappers still useful, but avoid README noise.
+var skipNames = map[string]bool{"README.md": true, "CHANGELOG.md": true, "LICENSE.md": true, "tools-mcp.md": true}
+
+const headerTemplate = `# %s CTF Playbook
+
+This playbook is a flat markdown conversion of vendored CTF skill packs.
+Provenance and source commits are recorded in skills/PROVENANCE.md.
+Use this strategy first; keep durable findings in notes.md and rely on the
+pre-computed artifact triage for file facts before running repeated discovery.
+
+`
+
+const (
+	maxFileText  = 12000
+	maxCategory  = 60000
+	omittedNote  = "\n... [additional sources omitted from this playbook; see skills/PROVENANCE.md]\n"
+	truncateNote = "\n... [truncated]"
+)
+
+func main() {
+	root, err := repoRoot()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "build_skills:", err)
+		os.Exit(1)
+	}
+	if err := run(root); err != nil {
+		fmt.Fprintln(os.Stderr, "build_skills:", err)
+		os.Exit(1)
+	}
+}
+
+func repoRoot() (string, error) {
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		return "", errors.New("cannot resolve script source path")
+	}
+	return filepath.Dir(filepath.Dir(file)), nil
+}
+
+func run(root string) error {
+	vendor := filepath.Join(root, "skills", "vendor")
+	if err := os.MkdirAll(filepath.Join(root, "skills"), 0o755); err != nil {
+		return err
+	}
+	provenance := []string{
+		"# Skills Provenance",
+		"",
+		"Flat playbooks in this directory were generated by `scripts/build_skills.go`",
+		"from the repositories below, cloned under `skills/vendor/` (not Go's `vendor/`,",
+		"which is reserved for Go module vendoring).",
+		"",
+		"| Repository | URL | Commit |",
+		"|---|---|---|",
+	}
+	entries, err := os.ReadDir(vendor)
+	if err != nil {
+		return err
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		p := filepath.Join(vendor, name)
+		info, statErr := os.Stat(filepath.Join(p, ".git"))
+		if statErr != nil || !info.IsDir() {
+			continue
+		}
+		url, commit := gitOutput(p, "remote", "get-url", "origin"), gitOutput(p, "rev-parse", "HEAD")
+		if url == "" || commit == "" {
+			url = ""
+			commit = "unknown"
+		}
+		provenance = append(provenance, fmt.Sprintf("| %s | %s | `%s` |", name, url, commit))
+	}
+	provenance = append(provenance, "", "## Category Sources", "")
+
+	for _, cat := range categories {
+		seen := map[string]bool{}
+		out := []string{fmt.Sprintf(headerTemplate, cat.name)}
+		sources := []string{}
+		total := 0
+		for _, pat := range cat.patterns {
+			matches, globErr := filepath.Glob(filepath.Join(vendor, filepath.FromSlash(pat)))
+			if globErr != nil {
+				return globErr
+			}
+			sort.Strings(matches)
+			for _, path := range matches {
+				relOS, relErr := filepath.Rel(vendor, path)
+				if relErr != nil {
+					return relErr
+				}
+				rel := filepath.ToSlash(relOS)
+				if seen[rel] || skipNames[filepath.Base(path)] {
+					continue
+				}
+				seen[rel] = true
+				data, readErr := os.ReadFile(path)
+				if readErr != nil {
+					return readErr
+				}
+				text := strings.TrimSpace(strings.ToValidUTF8(string(data), "\uFFFD"))
+				if text == "" {
+					continue
+				}
+				if runeLen(text) > maxFileText {
+					text = string([]rune(text)[:maxFileText]) + truncateNote
+				}
+				block := fmt.Sprintf("\n## Source: %s\n\n%s\n", rel, text)
+				if total+runeLen(block) > maxCategory {
+					if total == 0 {
+						out = append(out, string([]rune(block)[:maxCategory]))
+						sources = append(sources, rel)
+					} else {
+						out = append(out, omittedNote)
+					}
+					total = maxCategory + 1
+					break
+				}
+				total += runeLen(block)
+				sources = append(sources, rel)
+				out = append(out, block)
+			}
+			if total > maxCategory {
+				break
+			}
+		}
+		content := strings.Join(out, "")
+		outputPath := filepath.Join(root, "skills", cat.name+".md")
+		if err := os.WriteFile(outputPath, []byte(content), 0o644); err != nil {
+			return err
+		}
+		provenance = append(provenance, fmt.Sprintf("### %s (`skills/%s.md`)", cat.name, cat.name))
+		for _, s := range sources {
+			provenance = append(provenance, fmt.Sprintf("- `%s`", s))
+		}
+		provenance = append(provenance, "")
+		info, statErr := os.Stat(outputPath)
+		if statErr != nil {
+			return statErr
+		}
+		fmt.Printf("%s: %d files, %d bytes\n", cat.name, len(sources), info.Size())
+	}
+
+	return os.WriteFile(filepath.Join(root, "skills", "PROVENANCE.md"), []byte(strings.Join(provenance, "\n")+"\n"), 0o644)
+}
+
+func runeLen(s string) int {
+	return len([]rune(s))
+}
+
+func gitOutput(dir string, args ...string) string {
+	cmdArgs := append([]string{"-C", dir}, args...)
+	out, err := exec.Command("git", cmdArgs...).Output()
+	if err != nil {
+		return ""
+	}
+	return string(bytes.TrimSpace(out))
+}

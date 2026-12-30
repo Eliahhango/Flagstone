@@ -11,7 +11,6 @@ import (
 
 	"github.com/Eliahhango/Flagstone/logbuf"
 	"github.com/Eliahhango/Flagstone/provider"
-	"github.com/Eliahhango/Flagstone/solver"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -34,7 +33,7 @@ func (s *Server) buildSettings(r *http.Request) (settingsResponse, error) {
 	st := s.provider.Status()
 	resp := settingsResponse{
 		DefaultMaxSteps: s.solver.DefaultMaxSteps(),
-		MaxStepsLimit:   solver.MaxStepsLimit,
+		MaxStepsLimit:   s.solver.StepsLimit(),
 		WorkspaceRoot:   s.cfg.WorkspaceRoot,
 		ListenAddr:      s.cfg.ListenAddr,
 		MaxBodyBytes:    s.cfg.MaxBodyBytes,
@@ -44,7 +43,7 @@ func (s *Server) buildSettings(r *http.Request) (settingsResponse, error) {
 		ProfileName:     st.ProfileName,
 	}
 	if raw, ok, err := s.store.GetSetting(r.Context(), settingDefaultMaxSteps); err == nil && ok {
-		if n, perr := strconv.Atoi(strings.TrimSpace(raw)); perr == nil && n >= 1 && n <= solver.MaxStepsLimit {
+		if n, perr := strconv.Atoi(strings.TrimSpace(raw)); perr == nil && n >= 1 && n <= s.solver.StepsLimit() {
 			resp.DefaultMaxSteps = n
 		}
 	} else if err != nil {
@@ -79,8 +78,8 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "no fields to update")
 		return
 	}
-	if *req.DefaultMaxSteps < 1 || *req.DefaultMaxSteps > solver.MaxStepsLimit {
-		writeErr(w, http.StatusBadRequest, fmt.Sprintf("default_max_steps must be 1-%d", solver.MaxStepsLimit))
+	if *req.DefaultMaxSteps < 1 || *req.DefaultMaxSteps > s.solver.StepsLimit() {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("default_max_steps must be 1-%d", s.solver.StepsLimit()))
 		return
 	}
 	if err := s.store.SetSetting(r.Context(), settingDefaultMaxSteps, strconv.Itoa(*req.DefaultMaxSteps)); err != nil {

@@ -12,6 +12,7 @@ import (
 	"github.com/Eliahhango/Flagstone/config"
 	"github.com/Eliahhango/Flagstone/db"
 	"github.com/Eliahhango/Flagstone/logbuf"
+	"github.com/Eliahhango/Flagstone/platform"
 	"github.com/Eliahhango/Flagstone/provider"
 	"github.com/Eliahhango/Flagstone/solver"
 	"github.com/Eliahhango/Flagstone/webui"
@@ -23,12 +24,15 @@ func (e simpleError) Error() string { return string(e) }
 func errString(s string) error      { return simpleError(s) }
 
 type Server struct {
-	cfg      config.Config
-	store    *db.DB
-	solver   *solver.Service
-	provider *provider.Manager
-	jwtKey   []byte
-	handler  http.Handler
+	cfg         config.Config
+	store       *db.DB
+	solver      *solver.Service
+	provider    *provider.Manager
+	platforms   *platform.Service
+	platformKey []byte
+	jwtKey      []byte
+	handler     http.Handler
+	loginLimit  *rateLimiter
 }
 
 func New(cfg config.Config, store *db.DB) (*Server, error) {
@@ -42,23 +46,40 @@ func New(cfg config.Config, store *db.DB) (*Server, error) {
 		Model:   cfg.LLMModel,
 		APIKey:  os.Getenv("FLAGSTONE_LLM_API_KEY"),
 	}, cfg.MaxCalls, cfg.MaxTokens, store)
+	stepsLimit := cfg.MaxStepsLimit
+	if stepsLimit <= 0 {
+		stepsLimit = solver.MaxStepsLimit
+	}
+	if stepsLimit > 256 {
+		stepsLimit = 256
+	}
 	defaultSteps := 6
 	startupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if raw, ok, err := store.GetSetting(startupCtx, settingDefaultMaxSteps); err == nil && ok {
-		if n, perr := strconv.Atoi(strings.TrimSpace(raw)); perr == nil && n >= 1 && n <= solver.MaxStepsLimit {
+		if n, perr := strconv.Atoi(strings.TrimSpace(raw)); perr == nil && n >= 1 && n <= stepsLimit {
 			defaultSteps = n
 		}
 	} else if err != nil {
 		logbuf.Warnf("settings", "load default max steps failed: %v", err)
 	}
 	svc := solver.New(store, mgr, cfg.WorkspaceRoot, defaultSteps, cfg.MaxTokens)
+	svc.SetMaxStepsLimit(stepsLimit)
+	svc.SetCompletionTokens(cfg.CompletionTokens)
+	svc.SetResumeStepDelta(cfg.ResumeStepDelta)
+	svc.SetSkillsDir(cfg.SkillsDir)
+	platformKey := platform.DeriveKey(key)
+	platformSvc := platform.NewService(store, platformKey)
+	svc.SetFlagVerifier(platformSvc)
 	s := &Server{
-		cfg:      cfg,
-		store:    store,
-		solver:   svc,
-		provider: mgr,
-		jwtKey:   key,
+		cfg:         cfg,
+		store:       store,
+		solver:      svc,
+		provider:    mgr,
+		platforms:   platformSvc,
+		platformKey: platformKey,
+		jwtKey:      key,
+		loginLimit:  newRateLimiter(10, 5*time.Minute),
 	}
 	if profile, err := store.ActiveLLMProfile(startupCtx); err == nil {
 		mgr.UseProfile(profile.Name, llmProviderConfig(profile))
@@ -68,7 +89,7 @@ func New(cfg config.Config, store *db.DB) (*Server, error) {
 	if n, err := store.RecoverInterruptedSolverRuns(startupCtx); err != nil {
 		logbuf.Warnf("solver", "recover interrupted solver runs failed: %v", err)
 	} else if n > 0 {
-		logbuf.Warnf("solver", "marked %d interrupted solver run(s) as failed after restart", n)
+		logbuf.Warnf("solver", "marked %d interrupted solver run(s) as paused after restart (resume via API)", n)
 	}
 	s.handler = s.routes()
 	return s, nil
@@ -97,6 +118,7 @@ func (s *Server) routes() http.Handler {
 	api.HandleFunc("GET /api/runs", s.handleListRuns)
 	api.HandleFunc("GET /api/runs/{id}", s.handleGetRun)
 	api.HandleFunc("POST /api/runs/{id}/cancel", s.handleCancelRun)
+	api.HandleFunc("POST /api/runs/{id}/resume", s.handleResumeRun)
 	api.HandleFunc("GET /api/runs/{id}/files", s.handleListRunFiles)
 	api.HandleFunc("GET /api/runs/{id}/file", s.handleGetRunFile)
 
@@ -126,6 +148,19 @@ func (s *Server) routes() http.Handler {
 	api.HandleFunc("POST /api/llm/test", s.handleLLMTest)
 	api.HandleFunc("POST /api/llm/models", s.handleLLMModels)
 
+	api.HandleFunc("GET /api/platforms", s.handleListPlatforms)
+	api.HandleFunc("POST /api/platforms", s.handleCreatePlatform)
+	api.HandleFunc("GET /api/platforms/{id}", s.handleGetPlatform)
+	api.HandleFunc("PUT /api/platforms/{id}", s.handleUpdatePlatform)
+	api.HandleFunc("DELETE /api/platforms/{id}", s.handleDeletePlatform)
+	api.HandleFunc("POST /api/platforms/{id}/connect", s.handleConnectPlatform)
+	api.HandleFunc("POST /api/platforms/{id}/sync", s.handleSyncPlatform)
+	api.HandleFunc("GET /api/platforms/{id}/challenges", s.handlePlatformChallenges)
+	api.HandleFunc("GET /api/platforms/{id}/challenges/{remoteId}", s.handlePlatformChallengeDetail)
+	api.HandleFunc("POST /api/platforms/{id}/challenges/{remoteId}/import", s.handleImportPlatformChallenge)
+	api.HandleFunc("POST /api/platforms/{id}/solve-batch", s.handlePlatformSolveBatch)
+	api.HandleFunc("GET /api/platforms/{id}/browse", s.handlePlatformBrowse)
+
 	root := http.NewServeMux()
 	root.Handle("/api/", s.requireAuth(api))
 	root.Handle("/", webui.Handler())
@@ -139,6 +174,9 @@ func (s *Server) routes() http.Handler {
 				writeErr(sw, http.StatusInternalServerError, "internal server error")
 			}
 		}()
+		sw.Header().Set("X-Content-Type-Options", "nosniff")
+		sw.Header().Set("X-Frame-Options", "DENY")
+		sw.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			sw.Header().Set("Cache-Control", "no-store")
 		}
@@ -220,7 +258,7 @@ func mapError(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, db.ErrApprovalNotPending):
 		writeErr(w, http.StatusConflict, err.Error())
-	case errors.Is(err, solver.ErrRunNotActive):
+	case errors.Is(err, solver.ErrRunNotActive), errors.Is(err, solver.ErrRunNotResumable):
 		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, provider.ErrNotConfigured):
 		writeErr(w, http.StatusServiceUnavailable, err.Error())

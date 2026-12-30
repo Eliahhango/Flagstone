@@ -144,6 +144,89 @@ func writeBinaryFile(dir, rel string, content []byte) error {
 	return err
 }
 
+// prepareELFSupport copies the host interpreter and a matching libc into the
+// workspace when the challenge has a dynamically linked ELF attachment, so
+// pwntools can be invoked with explicit libc/ld paths.
+func prepareELFSupport(dir string, files []string) []string {
+	readelf, err := exec.LookPath("readelf")
+	if err != nil {
+		return nil
+	}
+	copied := []string{}
+	seen := map[string]bool{}
+	for _, rel := range files {
+		if seen[rel] {
+			continue
+		}
+		seen[rel] = true
+		abs, jerr := security.SafeJoin(dir, rel)
+		if jerr != nil {
+			continue
+		}
+		f, oerr := os.Open(abs)
+		if oerr != nil {
+			continue
+		}
+		magic := make([]byte, 4)
+		n, _ := f.Read(magic)
+		_ = f.Close()
+		if n < 4 || string(magic) != "\x7fELF" {
+			continue
+		}
+		rcmd := exec.Command(readelf, "-l", "--", rel)
+		rcmd.Dir = dir
+		out, rerr := rcmd.Output()
+		if rerr != nil {
+			continue
+		}
+		interp := ""
+		for _, line := range strings.Split(string(out), "\n") {
+			if idx := strings.Index(line, "Requesting program interpreter: "); idx >= 0 {
+				v := strings.TrimSpace(line[idx+len("Requesting program interpreter: "):])
+				interp = strings.TrimSuffix(v, "]")
+				break
+			}
+		}
+		if interp == "" {
+			continue
+		}
+		ldRel := filepath.Base(interp)
+		copyHostFile := func(hostPath, destRel string) {
+			if _, serr := os.Stat(filepath.Join(dir, destRel)); serr == nil {
+				return
+			}
+			if _, serr := security.SafeJoin(dir, destRel); serr != nil {
+				return
+			}
+			data, rerr := os.ReadFile(hostPath)
+			if rerr != nil || len(data) == 0 || len(data) > MaxAttachmentSz {
+				return
+			}
+			if werr := writeBinaryFile(dir, destRel, data); werr == nil {
+				copied = append(copied, destRel)
+			}
+		}
+		copyHostFile(interp, ldRel)
+		ldDir := filepath.Dir(interp)
+		if resolved, rerr := filepath.EvalSymlinks(interp); rerr == nil {
+			ldDir = filepath.Dir(resolved)
+		}
+		for _, cand := range []string{
+			filepath.Join(ldDir, "libc.so.6"),
+			"/lib/x86_64-linux-gnu/libc.so.6",
+			"/usr/lib/x86_64-linux-gnu/libc.so.6",
+			"/lib64/libc.so.6",
+			"/lib/libc.so.6",
+		} {
+			if _, serr := os.Stat(cand); serr == nil {
+				copyHostFile(cand, "libc.so.6")
+				break
+			}
+		}
+	}
+	return copied
+}
+
 func fileSHA256(dir, rel string) (string, error) {
 	clean, err := cleanRelPath(rel)
 	if err != nil {
@@ -183,7 +266,7 @@ func (l *limitedBuffer) String() string { return l.buf.String() }
 
 // runPython executes a Python file inside the bubblewrap sandbox with all
 // mounts read-only except the challenge workspace and no network namespace.
-func runPython(ctx context.Context, dir, script string, args []string, timeout time.Duration) (string, int, error) {
+func runPython(ctx context.Context, dir, script string, args []string, timeout time.Duration, allowService bool) (string, int, error) {
 	clean, err := cleanRelPath(script)
 	if err != nil {
 		return "", 0, err
@@ -224,6 +307,13 @@ func runPython(ctx context.Context, dir, script string, args []string, timeout t
 	defer cancel()
 	argv := []string{
 		"--ro-bind", "/", "/",
+		// Mask host directories that can hold credentials or unrelated data.
+		// The challenge workspace is re-bound below at its real path.
+		"--tmpfs", "/home",
+		"--tmpfs", "/root",
+		"--tmpfs", "/var",
+		"--tmpfs", "/opt",
+		"--tmpfs", "/tmp",
 		"--bind", dir, dir,
 		"--dev", "/dev",
 		"--proc", "/proc",
@@ -231,8 +321,13 @@ func runPython(ctx context.Context, dir, script string, args []string, timeout t
 		"--die-with-parent",
 		"--new-session",
 		"--chdir", dir,
-		python, clean,
 	}
+	if allowService {
+		// Local challenge service is running on loopback; share the network
+		// namespace so pwntools can reach 127.0.0.1:<port>.
+		argv = append(argv, "--share-net")
+	}
+	argv = append(argv, python, clean)
 	argv = append(argv, cleanArgs...)
 	cmd := exec.CommandContext(runCtx, bwrap, argv...)
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + dir, "TMPDIR=" + dir, "PYTHONIOENCODING=utf-8", "PYTHONDONTWRITEBYTECODE=1"}
@@ -258,7 +353,7 @@ func runPython(ctx context.Context, dir, script string, args []string, timeout t
 // runCommand executes a bounded shell command inside the bubblewrap sandbox
 // with all mounts read-only except the challenge workspace (plus a temporary
 // /tmp) and no network namespace.
-func runCommand(ctx context.Context, dir, command string, timeout time.Duration) (string, int, error) {
+func runCommand(ctx context.Context, dir, command string, timeout time.Duration, allowService bool) (string, int, error) {
 	command = strings.TrimSpace(command)
 	if command == "" {
 		return "", 0, errors.New("command is required")
@@ -278,6 +373,11 @@ func runCommand(ctx context.Context, dir, command string, timeout time.Duration)
 	defer cancel()
 	argv := []string{
 		"--ro-bind", "/", "/",
+		"--tmpfs", "/home",
+		"--tmpfs", "/root",
+		"--tmpfs", "/var",
+		"--tmpfs", "/opt",
+		"--tmpfs", "/tmp",
 		"--bind", dir, dir,
 		"--dev", "/dev",
 		"--proc", "/proc",
@@ -290,8 +390,11 @@ func runCommand(ctx context.Context, dir, command string, timeout time.Duration)
 		"--setenv", "PYTHONIOENCODING", "utf-8",
 		"--setenv", "PYTHONDONTWRITEBYTECODE", "1",
 		"--chdir", dir,
-		sh, "-lc", command,
 	}
+	if allowService {
+		argv = append(argv, "--share-net")
+	}
+	argv = append(argv, sh, "-lc", command)
 	cmd := exec.CommandContext(runCtx, bwrap, argv...)
 	cmd.Env = []string{}
 	out := &limitedBuffer{max: MaxOutputBytes}

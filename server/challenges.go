@@ -234,6 +234,20 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"run": run})
 }
 
+func (s *Server) handleResumeRun(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r)
+	if err != nil {
+		mapError(w, err)
+		return
+	}
+	run, err := s.solver.ResumeRun(r.Context(), authSubject, id)
+	if err != nil {
+		mapError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"run": run})
+}
+
 func (s *Server) handleListRunFiles(w http.ResponseWriter, r *http.Request) {
 	id, err := parseID(r)
 	if err != nil {
@@ -347,6 +361,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		if run.Status == "queued" || run.Status == "running" || run.Status == "awaiting_approval" {
 			active++
 		}
+		_ = run
 	}
 	logbuf.Infof("dashboard", "dashboard requested")
 	writeJSON(w, http.StatusOK, map[string]any{

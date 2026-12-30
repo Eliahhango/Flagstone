@@ -121,3 +121,56 @@ CREATE TABLE IF NOT EXISTS approvals (
     decided_at timestamptz
 );
 CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, id);
+
+-- CTF platform connections. Credentials and session cookies are stored encrypted
+-- and are never returned by the API. The session lets Flagstone use the user's
+-- own authenticated login to list/import challenges and browse platform pages.
+CREATE TABLE IF NOT EXISTS platforms (
+    id bigserial PRIMARY KEY,
+    name text NOT NULL,
+    kind text NOT NULL DEFAULT 'ctfd',
+    base_url text NOT NULL,
+    username text NOT NULL DEFAULT '',
+    auth_mode text NOT NULL DEFAULT 'password',
+    credential text NOT NULL DEFAULT '',
+    session text NOT NULL DEFAULT '',
+    status text NOT NULL DEFAULT 'disconnected',
+    status_error text NOT NULL DEFAULT '',
+    auto_solve boolean NOT NULL DEFAULT false,
+    auto_submit boolean NOT NULL DEFAULT false,
+    flag_regex text NOT NULL DEFAULT '',
+    last_sync_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS platform_challenges (
+    id bigserial PRIMARY KEY,
+    platform_id bigint NOT NULL REFERENCES platforms(id) ON DELETE CASCADE,
+    remote_id text NOT NULL,
+    title text NOT NULL DEFAULT '',
+    category text NOT NULL DEFAULT 'misc',
+    difficulty text NOT NULL DEFAULT 'easy',
+    description text NOT NULL DEFAULT '',
+    value int NOT NULL DEFAULT 0,
+    remote_url text NOT NULL DEFAULT '',
+    connection_info text NOT NULL DEFAULT '',
+    files jsonb NOT NULL DEFAULT '[]'::jsonb,
+    solved boolean NOT NULL DEFAULT false,
+    imported_challenge_id bigint REFERENCES challenges(id) ON DELETE SET NULL,
+    raw jsonb NOT NULL DEFAULT '{}'::jsonb,
+    fetched_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (platform_id, remote_id)
+);
+CREATE INDEX IF NOT EXISTS idx_platform_challenges_platform ON platform_challenges(platform_id, category, value DESC);
+
+-- Challenges can be imported from a connected platform. The platform link is
+-- used to verify submitted flags against the remote platform when auto_submit
+-- is enabled on the platform connection.
+ALTER TABLE challenges ADD COLUMN IF NOT EXISTS platform_id bigint;
+ALTER TABLE challenges ADD COLUMN IF NOT EXISTS platform_name text NOT NULL DEFAULT '';
+ALTER TABLE challenges ADD COLUMN IF NOT EXISTS remote_id text NOT NULL DEFAULT '';
+ALTER TABLE challenges ADD COLUMN IF NOT EXISTS source_url text NOT NULL DEFAULT '';
+ALTER TABLE challenges ADD COLUMN IF NOT EXISTS connection_info text NOT NULL DEFAULT '';
+ALTER TABLE challenges ADD COLUMN IF NOT EXISTS service jsonb NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE solver_runs ADD COLUMN IF NOT EXISTS approved_scope jsonb NOT NULL DEFAULT '[]'::jsonb;

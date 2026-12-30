@@ -42,6 +42,11 @@ interface ProbePayload {
   host?: string;
   port?: number;
   data?: string;
+  urls?: string[];
+  framing?: string;
+  exchanges?: unknown[];
+  scope?: string[];
+  outside_scope?: boolean;
   thought?: string;
   run_id?: number;
 }
@@ -57,17 +62,27 @@ function parsePayload(raw: string): ProbePayload {
 }
 
 function actionLabel(action: string) {
-  if (action === "network_probe") return "HTTP network probe";
+  if (action === "network_probe" || action === "http_probe") return "HTTP network probe";
   if (action === "tcp_probe") return "TCP connection probe";
-  if (action === "http_probe") return "HTTP network probe";
+  if (action === "network_session") return "Network session";
+  if (action === "http_session") return "HTTP session";
+  if (action === "tcp_session") return "TCP session";
   return action.replaceAll("_", " ");
 }
 
 function targetSummary(a: RunApproval): string {
   const p = parsePayload(a.payload);
+  if (p.urls && p.urls.length > 0) {
+    return `${(p.method || "GET").toUpperCase()} ${p.urls.length} request(s): ${p.urls.join(", ")}`;
+  }
   if (p.url) return `${(p.method || "GET").toUpperCase()} ${p.url}`;
-  if (p.host) return `TCP ${p.host}:${p.port ?? "?"}`;
+  if (p.host) return `TCP ${p.host}:${p.port ?? "?"}${p.framing ? ` (${p.framing})` : ""}`;
   return a.payload || "—";
+}
+
+function scopeSummary(a: RunApproval): string {
+  const p = parsePayload(a.payload);
+  return p.scope && p.scope.length > 0 ? p.scope.join(", ") : "—";
 }
 
 export default function ApprovalsPage() {
@@ -85,7 +100,8 @@ export default function ApprovalsPage() {
   const approvals = data?.approvals ?? [];
   const pendingCount = data?.pending_count ?? 0;
   const targetPayload = target ? parsePayload(target.payload) : {};
-  const targetIsTCP = target?.action === "tcp_probe" || !!targetPayload.host;
+  const targetIsTCP = target?.action === "tcp_probe" || target?.action === "tcp_session" || !!targetPayload.host;
+  const isSession = target?.action === "network_session" || !!targetPayload.urls || !!targetPayload.exchanges;
 
   async function decide(approve: boolean) {
     if (!target) return;
@@ -97,7 +113,7 @@ export default function ApprovalsPage() {
       notifyRefresh();
       setNotice(
         approve
-          ? `Approved approval #${target.id}. One bounded ${targetIsTCP ? "TCP" : "HTTP"} probe runs against the exact target and the solver resumes.`
+          ? `Approved approval #${target.id}. The approved ${targetIsTCP ? "TCP" : "HTTP"} action runs against the shown target(s), the scope is persisted on the run, and the solver resumes.`
           : `Rejected approval #${target.id}. The solver run stops without making any network request.`,
       );
       setTarget(null);
@@ -158,6 +174,7 @@ export default function ApprovalsPage() {
                 <TableHead className="w-16">ID</TableHead>
                 <TableHead>Action</TableHead>
                 <TableHead>Target</TableHead>
+                <TableHead className="hidden xl:table-cell">Requested scope</TableHead>
                 <TableHead className="hidden md:table-cell">Challenge / Run</TableHead>
                 <TableHead>Status</TableHead>
                 <TableHead className="hidden lg:table-cell">Requested</TableHead>
@@ -171,6 +188,9 @@ export default function ApprovalsPage() {
                   <TableCell className="whitespace-nowrap">{actionLabel(a.action)}</TableCell>
                   <TableCell className="max-w-xs truncate font-mono text-xs" title={targetSummary(a)}>
                     {targetSummary(a)}
+                  </TableCell>
+                  <TableCell className="hidden max-w-xs truncate font-mono text-xs xl:table-cell" title={scopeSummary(a)}>
+                    {scopeSummary(a)}
                   </TableCell>
                   <TableCell className="hidden text-xs md:table-cell">
                     <Link href={`/challenges/?id=${a.challenge_id}`} className="hover:underline">
@@ -233,7 +253,28 @@ export default function ApprovalsPage() {
           <div className="space-y-3">
             {target ? (
               <div className="space-y-2 rounded-lg border bg-muted/40 p-3 text-sm">
-                {targetIsTCP ? (
+                {targetPayload.scope && targetPayload.scope.length > 0 ? (
+                  <div>
+                    <span className="text-muted-foreground text-xs">Requested scope (host:port, protocol)</span>
+                    <ul className="mt-1 space-y-0.5 font-mono text-xs">
+                      {targetPayload.scope.map((s) => (
+                        <li key={s}>{s}</li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
+                {targetPayload.urls && targetPayload.urls.length > 0 ? (
+                  <div>
+                    <span className="text-muted-foreground text-xs">
+                      HTTP session ({targetPayload.urls.length} request(s), shared cookie jar, redirects)
+                    </span>
+                    <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap rounded-md bg-background/60 p-2 font-mono text-[11px]">
+                      {targetPayload.urls.join("\n")}
+                    </pre>
+                  </div>
+                ) : null}
+                {!isSession ? (
+                  targetIsTCP ? (
                   <>
                     <div>
                       <span className="text-muted-foreground text-xs">Exact target</span>
@@ -283,7 +324,15 @@ export default function ApprovalsPage() {
                       </div>
                     ) : null}
                   </>
-                )}
+                  )
+                ) : null}
+                {targetPayload.framing || (targetPayload.exchanges && targetPayload.exchanges.length > 0) ? (
+                  <div className="text-xs">
+                    <span className="text-muted-foreground">TCP session framing:</span>{" "}
+                    <span className="font-mono">{targetPayload.framing || "none"}</span>
+                    <span className="text-muted-foreground"> · {targetPayload.exchanges?.length ?? 0} exchange(s)</span>
+                  </div>
+                ) : null}
                 {targetPayload.thought ? (
                   <div>
                     <span className="text-muted-foreground text-xs">Model reasoning</span>
@@ -295,8 +344,8 @@ export default function ApprovalsPage() {
             <div className="rounded-lg border bg-muted/40 p-3 text-sm">
               <p className="font-medium">What happens on approve</p>
               <p className="mt-1 text-muted-foreground">
-                Flagstone makes one bounded {targetIsTCP ? "TCP connection, sends the exact data shown above, and reads the response" : "HTTP request with the exact method, URL, headers, and body shown above"}, records the response
-                in the run transcript, and resumes the solver loop. No other host, port, or URL is contacted.
+                Flagstone runs the approved bounded {targetIsTCP ? "TCP action" : "HTTP action"} against the target(s) shown above, records the scope entries on the run, records the response
+                in the run transcript, and resumes the solver loop. Later sessions within that approved scope run without another approval; anything outside scope still asks for review.
               </p>
               <p className="mt-2 font-medium">What happens on reject</p>
               <p className="mt-1 text-muted-foreground">

@@ -12,29 +12,37 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+// ApprovedScopeEntry is a host:port/protocol pair an operator approved for a run.
+type ApprovedScopeEntry struct {
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+	Protocol string `json:"protocol"`
+}
+
 type SolverRun struct {
-	ID                int64      `json:"id"`
-	ChallengeID       int64      `json:"challenge_id"`
-	ChallengeTitle    string     `json:"challenge_title"`
-	ChallengeCategory string     `json:"challenge_category"`
-	Instructions      string     `json:"instructions"`
-	Status            string     `json:"status"`
-	MaxSteps          int        `json:"max_steps"`
-	StepsUsed         int        `json:"steps_used"`
-	Model             string     `json:"model"`
-	ProfileName       string     `json:"profile_name"`
-	TotalTokens       int        `json:"total_tokens"`
-	FlagCandidate     string     `json:"flag_candidate"`
-	FlagVerified      bool       `json:"flag_verified"`
-	WriteupPath       string     `json:"writeup_path"`
-	Summary           string     `json:"summary"`
-	Error             string     `json:"error"`
-	ApprovalID        *int64     `json:"approval_id,omitempty"`
-	PendingAction     string     `json:"-"`
-	CreatedAt         time.Time  `json:"created_at"`
-	UpdatedAt         time.Time  `json:"updated_at"`
-	StartedAt         *time.Time `json:"started_at,omitempty"`
-	FinishedAt        *time.Time `json:"finished_at,omitempty"`
+	ID                int64                `json:"id"`
+	ChallengeID       int64                `json:"challenge_id"`
+	ChallengeTitle    string               `json:"challenge_title"`
+	ChallengeCategory string               `json:"challenge_category"`
+	Instructions      string               `json:"instructions"`
+	Status            string               `json:"status"`
+	MaxSteps          int                  `json:"max_steps"`
+	StepsUsed         int                  `json:"steps_used"`
+	Model             string               `json:"model"`
+	ProfileName       string               `json:"profile_name"`
+	TotalTokens       int                  `json:"total_tokens"`
+	FlagCandidate     string               `json:"flag_candidate"`
+	FlagVerified      bool                 `json:"flag_verified"`
+	WriteupPath       string               `json:"writeup_path"`
+	Summary           string               `json:"summary"`
+	Error             string               `json:"error"`
+	ApprovalID        *int64               `json:"approval_id,omitempty"`
+	ApprovedScope     []ApprovedScopeEntry `json:"approved_scope"`
+	PendingAction     string               `json:"-"`
+	CreatedAt         time.Time            `json:"created_at"`
+	UpdatedAt         time.Time            `json:"updated_at"`
+	StartedAt         *time.Time           `json:"started_at,omitempty"`
+	FinishedAt        *time.Time           `json:"finished_at,omitempty"`
 }
 
 type SolverStep struct {
@@ -64,26 +72,34 @@ type RunApproval struct {
 	DecidedAt   *time.Time `json:"decided_at,omitempty"`
 }
 
-const solverRunColumns = `id,challenge_id,challenge_title,challenge_category,instructions,status,max_steps,steps_used,model,profile_name,total_tokens,flag_candidate,flag_verified,writeup_path,summary,error,approval_id,pending_action,created_at,updated_at,started_at,finished_at`
+const solverRunColumns = `id,challenge_id,challenge_title,challenge_category,instructions,status,max_steps,steps_used,model,profile_name,total_tokens,flag_candidate,flag_verified,writeup_path,summary,error,approval_id,pending_action,created_at,updated_at,started_at,finished_at,approved_scope`
 
 func scanSolverRun(row pgx.Row) (SolverRun, error) {
 	var r SolverRun
+	var scopeRaw []byte
 	err := row.Scan(&r.ID, &r.ChallengeID, &r.ChallengeTitle, &r.ChallengeCategory, &r.Instructions, &r.Status,
 		&r.MaxSteps, &r.StepsUsed, &r.Model, &r.ProfileName, &r.TotalTokens, &r.FlagCandidate, &r.FlagVerified,
-		&r.WriteupPath, &r.Summary, &r.Error, &r.ApprovalID, &r.PendingAction, &r.CreatedAt, &r.UpdatedAt, &r.StartedAt, &r.FinishedAt)
+		&r.WriteupPath, &r.Summary, &r.Error, &r.ApprovalID, &r.PendingAction, &r.CreatedAt, &r.UpdatedAt, &r.StartedAt, &r.FinishedAt, &scopeRaw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return SolverRun{}, ErrNotFound
+	}
+	if err == nil {
+		if len(scopeRaw) > 0 {
+			if jerr := json.Unmarshal(scopeRaw, &r.ApprovedScope); jerr != nil {
+				return SolverRun{}, fmt.Errorf("decode approved_scope: %w", jerr)
+			}
+		}
+		if r.ApprovedScope == nil {
+			r.ApprovedScope = []ApprovedScopeEntry{}
+		}
 	}
 	return r, err
 }
 
 func (d *DB) CreateSolverRun(ctx context.Context, challengeID int64, title, category, instructions string, maxSteps int) (SolverRun, error) {
-	var r SolverRun
-	err := d.Pool.QueryRow(ctx, `INSERT INTO solver_runs(challenge_id,challenge_title,challenge_category,instructions,max_steps,status)
+	r, err := scanSolverRun(d.Pool.QueryRow(ctx, `INSERT INTO solver_runs(challenge_id,challenge_title,challenge_category,instructions,max_steps,status)
 		VALUES($1,$2,$3,$4,$5,'queued') RETURNING `+solverRunColumns,
-		challengeID, title, category, instructions, maxSteps).Scan(&r.ID, &r.ChallengeID, &r.ChallengeTitle, &r.ChallengeCategory,
-		&r.Instructions, &r.Status, &r.MaxSteps, &r.StepsUsed, &r.Model, &r.ProfileName, &r.TotalTokens, &r.FlagCandidate,
-		&r.FlagVerified, &r.WriteupPath, &r.Summary, &r.Error, &r.ApprovalID, &r.PendingAction, &r.CreatedAt, &r.UpdatedAt, &r.StartedAt, &r.FinishedAt)
+		challengeID, title, category, instructions, maxSteps))
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 		return SolverRun{}, ErrRunActive
@@ -92,11 +108,19 @@ func (d *DB) CreateSolverRun(ctx context.Context, challengeID int64, title, cate
 }
 
 func (d *DB) UpdateSolverRun(ctx context.Context, r SolverRun) error {
-	_, err := d.Pool.Exec(ctx, `UPDATE solver_runs SET status=$2,steps_used=$3,model=$4,profile_name=$5,total_tokens=$6,
+	scope := r.ApprovedScope
+	if scope == nil {
+		scope = []ApprovedScopeEntry{}
+	}
+	scopeJSON, err := json.Marshal(scope)
+	if err != nil {
+		return err
+	}
+	_, err = d.Pool.Exec(ctx, `UPDATE solver_runs SET status=$2,steps_used=$3,model=$4,profile_name=$5,total_tokens=$6,
 		flag_candidate=$7,flag_verified=$8,writeup_path=$9,summary=$10,error=$11,approval_id=$12,pending_action=$13,
-		updated_at=now(),started_at=$14,finished_at=$15 WHERE id=$1`,
+		updated_at=now(),started_at=$14,finished_at=$15,max_steps=$16,approved_scope=$17::jsonb WHERE id=$1`,
 		r.ID, r.Status, r.StepsUsed, r.Model, r.ProfileName, r.TotalTokens, r.FlagCandidate, r.FlagVerified, r.WriteupPath,
-		r.Summary, r.Error, r.ApprovalID, r.PendingAction, r.StartedAt, r.FinishedAt)
+		r.Summary, r.Error, r.ApprovalID, r.PendingAction, r.StartedAt, r.FinishedAt, r.MaxSteps, string(scopeJSON))
 	return err
 }
 
@@ -156,18 +180,19 @@ func (d *DB) ListSolverSteps(ctx context.Context, runID int64) ([]SolverStep, er
 	return out, rows.Err()
 }
 
-// RecoverInterruptedSolverRuns marks queued/running/awaiting_approval runs failed
-// after a restart so no run is silently stuck claiming progress.
+// RecoverInterruptedSolverRuns marks queued/running/awaiting_approval runs paused
+// after a restart so no run is silently stuck claiming progress. Paused runs
+// can be resumed explicitly through the resume endpoint.
 func (d *DB) RecoverInterruptedSolverRuns(ctx context.Context) (int64, error) {
-	tag, err := d.Pool.Exec(ctx, `UPDATE solver_runs SET status='failed', error='interrupted by server restart',
-		pending_action='', finished_at=now(), updated_at=now()
+	tag, err := d.Pool.Exec(ctx, `UPDATE solver_runs SET status='paused', error='interrupted by server restart; resume to continue',
+		pending_action='', updated_at=now()
 		WHERE status IN ('queued','running','awaiting_approval')`)
 	if err != nil {
 		return 0, err
 	}
-	// Close any pending approvals tied to the now-failed runs.
-	_, _ = d.Pool.Exec(ctx, `UPDATE approvals SET status='cancelled', note='run interrupted by server restart', decided_at=now()
-		WHERE status='pending' AND run_id IN (SELECT id FROM solver_runs WHERE status='failed')`)
+	// Close any pending approvals tied to the paused runs.
+	_, _ = d.Pool.Exec(ctx, `UPDATE approvals SET status='cancelled', note='run paused by server restart', decided_at=now()
+		WHERE status='pending' AND run_id IN (SELECT id FROM solver_runs WHERE status='paused')`)
 	return tag.RowsAffected(), nil
 }
 

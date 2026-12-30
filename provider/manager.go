@@ -104,6 +104,13 @@ func (m *Manager) Config() (Config, bool) {
 	return c.Config(), true
 }
 
+// MaxOutputTokens returns the active profile's configured max output tokens (0
+// when the profile uses the provider default).
+func (m *Manager) MaxOutputTokens() int {
+	c, _, _ := m.current()
+	return c.Config().MaxOutputTokens
+}
+
 // CloneForRun returns an independent copy of the active configured client with
 // its own fresh call/token budget. The boolean is false when no model is set.
 func (m *Manager) CloneForRun(maxCalls, maxTokens int) (*Client, bool) {

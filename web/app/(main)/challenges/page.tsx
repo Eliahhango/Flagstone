@@ -63,6 +63,11 @@ interface ChallengeForm {
   expected_flag: string;
   clear_expected_flag: boolean;
   flag_regex: string;
+  service_type: string;
+  service_compose_file: string;
+  service_image: string;
+  service_command: string;
+  service_ports: string;
 }
 
 const EMPTY_FORM: ChallengeForm = {
@@ -73,7 +78,28 @@ const EMPTY_FORM: ChallengeForm = {
   expected_flag: "",
   clear_expected_flag: false,
   flag_regex: "",
+  service_type: "",
+  service_compose_file: "",
+  service_image: "",
+  service_command: "",
+  service_ports: "",
 };
+
+function buildServiceInput(form: ChallengeForm) {
+  const type = form.service_type.trim().toLowerCase();
+  if (!type) return { type: "" };
+  const ports = form.service_ports
+    .split(/[,\s]+/)
+    .map((v) => Number(v))
+    .filter((n) => Number.isInteger(n) && n > 0);
+  return {
+    type,
+    compose_file: type === "compose" ? form.service_compose_file.trim() : undefined,
+    image: type === "image" ? form.service_image.trim() : undefined,
+    command: type === "command" ? form.service_command.trim() : undefined,
+    ports,
+  };
+}
 
 export default function ChallengesPage() {
   const { data: listData, loading, error, reload } = useAsyncData(() => api.listChallenges());
@@ -184,6 +210,11 @@ export default function ChallengesPage() {
       expected_flag: "",
       clear_expected_flag: false,
       flag_regex: ch.flag_regex,
+      service_type: ch.service?.type ?? "",
+      service_compose_file: ch.service?.compose_file ?? "",
+      service_image: ch.service?.image ?? "",
+      service_command: ch.service?.command ?? "",
+      service_ports: (ch.service?.ports ?? []).join(", "),
     });
     setPendingFiles([]);
     setFormError("");
@@ -222,6 +253,7 @@ export default function ChallengesPage() {
           expected_flag: form.expected_flag,
           clear_expected_flag: form.clear_expected_flag,
           flag_regex: form.flag_regex,
+          service: buildServiceInput(form),
         });
       } else {
         const res = await api.createChallenge({
@@ -232,6 +264,7 @@ export default function ChallengesPage() {
           expected_flag: form.expected_flag,
           flag_regex: form.flag_regex,
           files: pendingFiles,
+          service: buildServiceInput(form),
         });
         selectChallenge(res.challenge.id);
       }
@@ -698,6 +731,52 @@ export default function ChallengesPage() {
                   Used when no expected flag is stored; matches are saved as needs_verification.
                 </p>
               </div>
+            </div>
+            <div className="space-y-2 rounded-lg border p-3">
+              <Label htmlFor="ch-service-type">Local challenge service (optional)</Label>
+              <Input
+                id="ch-service-type"
+                value={form.service_type}
+                onChange={(e) => setForm({ ...form, service_type: e.target.value })}
+                placeholder="none, compose, image, or command"
+                className="font-mono text-xs"
+              />
+              {form.service_type.trim().toLowerCase() === "compose" ? (
+                <Input
+                  value={form.service_compose_file}
+                  onChange={(e) => setForm({ ...form, service_compose_file: e.target.value })}
+                  placeholder="compose file path inside workspace, e.g. docker-compose.yml"
+                  className="font-mono text-xs"
+                />
+              ) : null}
+              {form.service_type.trim().toLowerCase() === "image" ? (
+                <Input
+                  value={form.service_image}
+                  onChange={(e) => setForm({ ...form, service_image: e.target.value })}
+                  placeholder="container image, e.g. ubuntu:24.04"
+                  className="font-mono text-xs"
+                />
+              ) : null}
+              {form.service_type.trim().toLowerCase() === "command" ? (
+                <Input
+                  value={form.service_command}
+                  onChange={(e) => setForm({ ...form, service_command: e.target.value })}
+                  placeholder="start command run in bubblewrap inside the workspace"
+                  className="font-mono text-xs"
+                />
+              ) : null}
+              {form.service_type.trim() !== "" ? (
+                <Input
+                  value={form.service_ports}
+                  onChange={(e) => setForm({ ...form, service_ports: e.target.value })}
+                  placeholder="loopback ports published for the solver, e.g. 1337, 8080"
+                  className="font-mono text-xs"
+                />
+              ) : null}
+              <p className="text-muted-foreground text-xs">
+                Flagstone starts the service for each run, adds 127.0.0.1 ports to the approved scope, and stops it
+                when the run ends. compose/image require Docker; unavailable runtimes fail visibly.
+              </p>
             </div>
             {!editing ? (
               <div className="space-y-1.5">

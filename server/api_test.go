@@ -38,7 +38,7 @@ func setupEnv(t *testing.T) *testEnv {
 		store.Close()
 		t.Fatalf("migrate: %v", err)
 	}
-	if _, err := store.Pool.Exec(ctx, `TRUNCATE settings, approvals, solver_steps, solver_runs, challenges, audit_log, provider_usage, llm_profiles RESTART IDENTITY CASCADE`); err != nil {
+	if _, err := store.Pool.Exec(ctx, `TRUNCATE settings, approvals, solver_steps, solver_runs, challenges, audit_log, provider_usage, llm_profiles, platform_challenges, platforms RESTART IDENTITY CASCADE`); err != nil {
 		store.Close()
 		t.Fatalf("truncate: %v", err)
 	}

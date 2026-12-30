@@ -1,3 +1,11 @@
+export interface ChallengeService {
+  type: "compose" | "image" | "command" | string;
+  compose_file?: string;
+  image?: string;
+  command?: string;
+  ports?: number[];
+}
+
 export interface Challenge {
   id: number;
   title: string;
@@ -8,8 +16,78 @@ export interface Challenge {
   flag_regex: string;
   files: string[];
   status: string;
+  platform_id?: number;
+  platform_name?: string;
+  remote_id?: string;
+  source_url?: string;
+  connection_info?: string;
+  service?: ChallengeService;
   created_at: string;
   updated_at: string;
+}
+
+export interface Platform {
+  id: number;
+  name: string;
+  kind: string;
+  base_url: string;
+  username: string;
+  auth_mode: string;
+  has_credential: boolean;
+  has_session: boolean;
+  status: string;
+  status_error: string;
+  auto_solve: boolean;
+  auto_submit: boolean;
+  flag_regex: string;
+  last_sync_at?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PlatformFile {
+  name: string;
+  url: string;
+}
+
+export interface PlatformChallenge {
+  id: number;
+  platform_id: number;
+  remote_id: string;
+  title: string;
+  category: string;
+  difficulty: string;
+  description: string;
+  value: number;
+  remote_url: string;
+  connection_info: string;
+  files: PlatformFile[];
+  solved: boolean;
+  imported_challenge_id?: number | null;
+  fetched_at: string;
+}
+
+export interface PlatformPage {
+  url: string;
+  path: string;
+  title: string;
+  text: string;
+  status: number;
+  links: { text: string; path: string; url: string }[];
+}
+
+export interface PlatformInput {
+  name: string;
+  kind: string;
+  base_url: string;
+  username: string;
+  auth_mode: string;
+  password?: string;
+  api_token?: string;
+  auto_solve: boolean;
+  auto_submit: boolean;
+  flag_regex: string;
+  reconnect?: boolean;
 }
 
 export interface Attachment {
@@ -27,6 +105,7 @@ export interface ChallengeInput {
   clear_expected_flag?: boolean;
   flag_regex: string;
   files?: Attachment[];
+  service?: ChallengeService;
 }
 
 export interface SolverRun {
@@ -47,10 +126,17 @@ export interface SolverRun {
   summary: string;
   error: string;
   approval_id?: number;
+  approved_scope?: ApprovedScopeEntry[];
   created_at: string;
   updated_at: string;
   started_at?: string;
   finished_at?: string;
+}
+
+export interface ApprovedScopeEntry {
+  host: string;
+  port: number;
+  protocol: string;
 }
 
 export interface SolverStep {
@@ -378,6 +464,7 @@ export const api = {
   },
   getRun: (id: number) => request<RunDetail>(`/runs/${id}`),
   cancelRun: (id: number) => request<{ run: SolverRun }>(`/runs/${id}/cancel`, { method: "POST", body: jsonBody({}) }),
+  resumeRun: (id: number) => request<{ run: SolverRun }>(`/runs/${id}/resume`, { method: "POST", body: jsonBody({}) }),
   listRunFiles: (id: number) => request<{ files: string[] }>(`/runs/${id}/files`),
   readRunFile: async (id: number, path: string) => {
     const r = await requestFile(`/runs/${id}/file?path=${encodeURIComponent(path)}`);
@@ -438,6 +525,40 @@ export const api = {
     request<{ result: ProviderResult }>("/llm/test", { method: "POST", body: jsonBody(input) }),
   listLLMModels: (input: LLMConnectionInput) =>
     request<{ models: string[] }>("/llm/models", { method: "POST", body: jsonBody(input) }),
+
+  listPlatforms: () => request<{ platforms: Platform[] }>("/platforms"),
+  createPlatform: (input: PlatformInput) =>
+    request<{ platform: Platform }>("/platforms", { method: "POST", body: jsonBody(input) }),
+  getPlatform: (id: number) =>
+    request<{ platform: Platform; challenges: PlatformChallenge[] }>(`/platforms/${id}`),
+  updatePlatform: (id: number, input: PlatformInput) =>
+    request<{ platform: Platform }>(`/platforms/${id}`, { method: "PUT", body: jsonBody(input) }),
+  deletePlatform: (id: number) => request<{ ok: boolean }>(`/platforms/${id}`, { method: "DELETE" }),
+  connectPlatform: (id: number) =>
+    request<{ platform: Platform }>(`/platforms/${id}/connect`, { method: "POST", body: jsonBody({}) }),
+  syncPlatform: (id: number) =>
+    request<{ challenges: PlatformChallenge[]; synced: number; last_sync_at: string }>(
+      `/platforms/${id}/sync`,
+      { method: "POST", body: jsonBody({}) },
+    ),
+  browsePlatform: (id: number, path: string) =>
+    request<PlatformPage>(`/platforms/${id}/browse?path=${encodeURIComponent(path)}`),
+  importPlatformChallenge: (id: number, remoteId: string, input: { start_run: boolean; max_steps?: number; instructions?: string }) =>
+    request<{
+      challenge: Challenge;
+      run?: SolverRun;
+      run_error?: string;
+      already_imported?: boolean;
+      skipped_files?: string[];
+    }>(`/platforms/${id}/challenges/${encodeURIComponent(remoteId)}/import`, {
+      method: "POST",
+      body: jsonBody(input),
+    }),
+  solvePlatformBatch: (id: number, input: { limit?: number; max_steps?: number }) =>
+    request<{ started: number; results: { remote_id: string; title: string; challenge_id?: number; error?: string; run?: SolverRun; run_error?: string }[] }>(
+      `/platforms/${id}/solve-batch`,
+      { method: "POST", body: jsonBody(input) },
+    ),
 };
 
 export function notifyRefresh() {

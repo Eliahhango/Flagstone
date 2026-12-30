@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -28,9 +29,21 @@ func TestParsePlan(t *testing.T) {
 	if _, err := parsePlan(`not json`); err == nil {
 		t.Fatal("non-JSON must fail")
 	}
-	p, err = parsePlan(`{"action":"run_python","path":"a.py","timeout_seconds":99}`)
-	if err != nil || p.TimeoutSeconds != 30 {
-		t.Fatalf("timeout should clamp to 30: %+v %v", p, err)
+	p, err = parsePlan(`{"action":"run_python","path":"a.py","timeout_seconds":999}`)
+	if err != nil || p.TimeoutSeconds != 600 {
+		t.Fatalf("run_python timeout should clamp to 600: %+v %v", p, err)
+	}
+	p, err = parsePlan(`{"action":"run_command","command":"echo ok","timeout_seconds":45}`)
+	if err != nil || p.TimeoutSeconds != 45 {
+		t.Fatalf("run_command timeout up to 600 should be accepted: %+v %v", p, err)
+	}
+	if _, err := parsePlan(`{"action":"http_probe","url":"https://example.com","timeout_seconds":99}`); err != nil {
+		t.Fatalf("http_probe parse failed: %v", err)
+	} else {
+		p, _ = parsePlan(`{"action":"http_probe","url":"https://example.com","timeout_seconds":99}`)
+		if p.TimeoutSeconds != 30 {
+			t.Fatalf("non-shell timeout should clamp to 30, got %d", p.TimeoutSeconds)
+		}
 	}
 	if _, err := parsePlan(`{"action":"run_command"}`); err == nil || !strings.Contains(err.Error(), "requires command") {
 		t.Fatalf("run_command without command must fail, got %v", err)
@@ -111,7 +124,7 @@ print("cwd", os.path.isdir(os.getcwd()))
 	if _, err := writeTextFile(dir, "check.py", []byte(script)); err != nil {
 		t.Fatal(err)
 	}
-	out, code, err := runPython(context.Background(), dir, "check.py", nil, 10*time.Second)
+	out, code, err := runPython(context.Background(), dir, "check.py", nil, 10*time.Second, false)
 	if err != nil {
 		t.Fatalf("sandbox run failed: %v", err)
 	}
@@ -126,15 +139,51 @@ print("cwd", os.path.isdir(os.getcwd()))
 	if data, err := readTextFile(dir, "out.txt", 1024); err != nil || data != "workspace-writable" {
 		t.Fatalf("workspace write not visible: %q %v", data, err)
 	}
-	if _, _, err := runPython(context.Background(), dir, "missing.py", nil, time.Second); err == nil {
+	if _, _, err := runPython(context.Background(), dir, "missing.py", nil, time.Second, false); err == nil {
 		t.Fatal("missing script must fail")
 	}
 	if _, err := writeTextFile(dir, "loop.py", []byte("while True:\n    pass\n")); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = runPython(context.Background(), dir, "loop.py", nil, 300*time.Millisecond)
+	_, _, err = runPython(context.Background(), dir, "loop.py", nil, 300*time.Millisecond, false)
 	if err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("expected timeout, got %v", err)
+	}
+}
+
+func TestSandboxHidesHostHomeAndSecrets(t *testing.T) {
+	dir := t.TempDir()
+	hostSecret, err := os.CreateTemp("", "flagstone-host-secret-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(hostSecret.Name())
+	if _, err := hostSecret.WriteString("do-not-leak"); err != nil {
+		t.Fatal(err)
+	}
+	_ = hostSecret.Close()
+	script := `import os
+print("host_home_hidden", end=" ")
+print("YES" if not os.path.exists("/home/eliah") else "NO")
+print("host_tmp_secret_hidden", end=" ")
+print("YES" if not os.path.exists(` + strconv.Quote(hostSecret.Name()) + `) else "NO")
+`
+	if _, err := writeTextFile(dir, "check.py", []byte(script)); err != nil {
+		t.Fatal(err)
+	}
+	out, code, err := runPython(context.Background(), dir, "check.py", nil, 10*time.Second, false)
+	if err != nil || code != 0 {
+		t.Fatalf("sandbox python failed: code=%d err=%v out=%s", code, err, out)
+	}
+	for _, want := range []string{"host_home_hidden YES", "host_tmp_secret_hidden YES"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("sandbox leaked host directories, missing %q:\n%s", want, out)
+		}
+	}
+	cmd := `if [ -e /home/eliah ]; then echo host_home NO; else echo host_home YES; fi`
+	out, code, err = runCommand(context.Background(), dir, cmd, 10*time.Second, false)
+	if err != nil || code != 0 || !strings.Contains(out, "host_home YES") {
+		t.Fatalf("run_command leaked host home: code=%d err=%v out=%s", code, err, out)
 	}
 }
 
@@ -168,7 +217,7 @@ cat out.txt
 echo sum=$((2+3))
 python3 netcheck.py
 if (echo x > /etc/flagstone-cmd-test) 2>/dev/null; then echo system_write NO; else echo system_write YES; fi`
-	out, code, err := runCommand(context.Background(), dir, cmd, 10*time.Second)
+	out, code, err := runCommand(context.Background(), dir, cmd, 10*time.Second, false)
 	if err != nil {
 		t.Fatalf("run_command failed: %v", err)
 	}
@@ -183,10 +232,10 @@ if (echo x > /etc/flagstone-cmd-test) 2>/dev/null; then echo system_write NO; el
 	if data, err := readTextFile(dir, "out.txt", 1024); err != nil || data != "cmd-ok\n" {
 		t.Fatalf("workspace write not visible: %q %v", data, err)
 	}
-	if _, _, err := runCommand(context.Background(), dir, "", time.Second); err == nil {
+	if _, _, err := runCommand(context.Background(), dir, "", time.Second, false); err == nil {
 		t.Fatal("empty command must fail")
 	}
-	_, _, err = runCommand(context.Background(), dir, "sleep 2", 300*time.Millisecond)
+	_, _, err = runCommand(context.Background(), dir, "sleep 2", 300*time.Millisecond, false)
 	if err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("expected command timeout, got %v", err)
 	}

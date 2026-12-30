@@ -19,24 +19,49 @@ import (
 	"github.com/Eliahhango/Flagstone/provider"
 )
 
-const MaxStepsLimit = 24
+const (
+	// MaxStepsLimit is the default ceiling for a run's step budget. The server
+	// can lower or raise it through Config.MaxStepsLimit within a safe bound.
+	MaxStepsLimit           = 64
+	MaxActionTimeoutSeconds = 600
+	defaultCompletionTokens = 4000
+	maxPlanParseRetries     = 2
+)
 
 var (
-	ErrRunNotActive = errors.New("solver run is not active")
-	defaultFlagRe   = regexp.MustCompile(`^[A-Za-z0-9_]+\{[^{}\r\n]{1,300}\}$`)
+	ErrRunNotActive    = errors.New("solver run is not active")
+	ErrRunNotResumable = errors.New("solver run is not resumable")
+	errPlanUnparseable = errors.New("model reply could not be parsed as a valid action after retries")
+	defaultFlagRe      = regexp.MustCompile(`^[A-Za-z0-9_]+\{[^{}\r\n]{1,300}\}$`)
 )
+
+// FlagVerifier checks a candidate flag against an external platform (for
+// example a connected CTFd/rCTF instance) when the challenge was imported
+// from that platform and has no stored expected flag.
+type FlagVerifier interface {
+	AttemptFlag(ctx context.Context, platformID int64, remoteID, flag string) (bool, error)
+}
 
 // Service owns challenge workspaces and the bounded autonomous solver loop.
 type Service struct {
-	store           *db.DB
-	manager         *provider.Manager
-	workspaceRoot   string
-	defaultMaxSteps int
-	maxTokens       int
+	store            *db.DB
+	manager          *provider.Manager
+	workspaceRoot    string
+	defaultMaxSteps  int
+	maxStepsLimit    int
+	maxTokens        int
+	completionTokens int
+	resumeStepDelta  int
+	skillsDir        string
+	verifier         FlagVerifier
 
-	mu      sync.Mutex
-	cancels map[int64]context.CancelFunc
+	mu       sync.Mutex
+	cancels  map[int64]context.CancelFunc
+	services map[int64]*runningService
 }
+
+// SetFlagVerifier installs the optional platform verifier used on submit.
+func (s *Service) SetFlagVerifier(v FlagVerifier) { s.verifier = v }
 
 func New(store *db.DB, manager *provider.Manager, workspaceRoot string, defaultMaxSteps, maxTokens int) *Service {
 	if defaultMaxSteps <= 0 {
@@ -49,21 +74,56 @@ func New(store *db.DB, manager *provider.Manager, workspaceRoot string, defaultM
 		maxTokens = 120000
 	}
 	return &Service{
-		store:           store,
-		manager:         manager,
-		workspaceRoot:   workspaceRoot,
-		defaultMaxSteps: defaultMaxSteps,
-		maxTokens:       maxTokens,
-		cancels:         map[int64]context.CancelFunc{},
+		store:            store,
+		manager:          manager,
+		workspaceRoot:    workspaceRoot,
+		defaultMaxSteps:  defaultMaxSteps,
+		maxStepsLimit:    MaxStepsLimit,
+		maxTokens:        maxTokens,
+		completionTokens: defaultCompletionTokens,
+		resumeStepDelta:  MaxStepsLimit / 2,
+		cancels:          map[int64]context.CancelFunc{},
+		services:         map[int64]*runningService{},
 	}
 }
 
 func (s *Service) DefaultMaxSteps() int { return s.defaultMaxSteps }
 
-func (s *Service) SetDefaultMaxSteps(n int) {
-	if n >= 1 && n <= MaxStepsLimit {
+func (s *Service) StepsLimit() int { return s.maxStepsLimit }
+
+func (s *Service) SetMaxStepsLimit(n int) {
+	if n < 1 {
+		return
+	}
+	if n > 256 {
+		n = 256
+	}
+	s.maxStepsLimit = n
+	if s.defaultMaxSteps > n {
 		s.defaultMaxSteps = n
 	}
+}
+
+func (s *Service) SetDefaultMaxSteps(n int) {
+	if n >= 1 && n <= s.maxStepsLimit {
+		s.defaultMaxSteps = n
+	}
+}
+
+func (s *Service) SetCompletionTokens(n int) {
+	if n >= 64 && n <= 32768 {
+		s.completionTokens = n
+	}
+}
+
+func (s *Service) SetResumeStepDelta(n int) {
+	if n >= 1 {
+		s.resumeStepDelta = n
+	}
+}
+
+func (s *Service) SetSkillsDir(dir string) {
+	s.skillsDir = strings.TrimSpace(dir)
 }
 
 // Attachment is a text or base64-encoded file uploaded with a challenge.
@@ -75,14 +135,20 @@ type Attachment struct {
 
 // ChallengeInput is the user-editable challenge definition.
 type ChallengeInput struct {
-	Title         string       `json:"title"`
-	Category      string       `json:"category"`
-	Difficulty    string       `json:"difficulty"`
-	Description   string       `json:"description"`
-	ExpectedFlag  string       `json:"expected_flag"`
-	ClearExpected bool         `json:"clear_expected_flag"`
-	FlagRegex     string       `json:"flag_regex"`
-	Files         []Attachment `json:"files,omitempty"`
+	Title          string               `json:"title"`
+	Category       string               `json:"category"`
+	Difficulty     string               `json:"difficulty"`
+	Description    string               `json:"description"`
+	ExpectedFlag   string               `json:"expected_flag"`
+	ClearExpected  bool                 `json:"clear_expected_flag"`
+	FlagRegex      string               `json:"flag_regex"`
+	Files          []Attachment         `json:"files,omitempty"`
+	PlatformID     int64                `json:"platform_id,omitempty"`
+	PlatformName   string               `json:"platform_name,omitempty"`
+	RemoteID       string               `json:"remote_id,omitempty"`
+	SourceURL      string               `json:"source_url,omitempty"`
+	ConnectionInfo string               `json:"connection_info,omitempty"`
+	Service        *db.ChallengeService `json:"service,omitempty"`
 }
 
 func validateChallengeInput(in ChallengeInput, hasExisting bool) (db.Challenge, error) {
@@ -135,9 +201,36 @@ func validateChallengeInput(in ChallengeInput, hasExisting bool) (db.Challenge, 
 	if len(in.Files) > MaxAttachments {
 		return db.Challenge{}, fmt.Errorf("at most %d attachments are allowed", MaxAttachments)
 	}
+	var platformID *int64
+	if in.PlatformID > 0 {
+		id := in.PlatformID
+		platformID = &id
+	}
+	sourceURL := strings.TrimSpace(in.SourceURL)
+	if len(sourceURL) > 500 {
+		sourceURL = sourceURL[:500]
+	}
+	remoteID := strings.TrimSpace(in.RemoteID)
+	if len(remoteID) > 120 {
+		remoteID = remoteID[:120]
+	}
+	platformName := strings.TrimSpace(in.PlatformName)
+	if len(platformName) > 120 {
+		platformName = platformName[:120]
+	}
+	connInfo := strings.TrimSpace(in.ConnectionInfo)
+	if len([]rune(connInfo)) > 1000 {
+		connInfo = string([]rune(connInfo)[:1000])
+	}
+	svc, err := validateChallengeService(in.Service)
+	if err != nil {
+		return db.Challenge{}, err
+	}
 	return db.Challenge{
 		Title: title, Category: category, Difficulty: difficulty, Description: desc,
 		ExpectedFlag: flag, FlagRegex: rx,
+		PlatformID: platformID, PlatformName: platformName, RemoteID: remoteID, SourceURL: sourceURL,
+		ConnectionInfo: connInfo, Service: svc,
 	}, nil
 }
 
@@ -196,9 +289,14 @@ func (s *Service) CreateChallenge(ctx context.Context, actor string, in Challeng
 		return db.Challenge{}, err
 	}
 	created.Files = names
+	verificationWarning := created.ExpectedFlag == "" && created.FlagRegex == ""
+	if verificationWarning {
+		logbuf.Warnf("challenge", "challenge #%d %q has neither an expected flag nor flag_regex; submissions can only stay needs_verification", created.ID, created.Title)
+	}
 	s.audit(ctx, actor, "challenge.create", created.ID, created.Title, map[string]any{
 		"category": created.Category, "difficulty": created.Difficulty,
 		"has_expected_flag": created.HasExpectedFlag, "files": names,
+		"verification_warning": verificationWarning,
 	})
 	logbuf.Infof("challenge", "created challenge #%d %q (%d files)", created.ID, created.Title, len(names))
 	return created, nil
@@ -248,6 +346,9 @@ func (s *Service) UpdateChallenge(ctx context.Context, actor string, id int64, i
 		ch.ExpectedFlag = existing.ExpectedFlag
 	}
 	ch.Files = existing.Files
+	if in.Service == nil {
+		ch.Service = existing.Service
+	}
 	updated, err := s.store.UpdateChallenge(ctx, ch)
 	if err != nil {
 		return db.Challenge{}, err
@@ -371,8 +472,8 @@ func (s *Service) StartRun(ctx context.Context, actor string, challengeID int64,
 	if maxSteps <= 0 {
 		maxSteps = s.defaultMaxSteps
 	}
-	if maxSteps > MaxStepsLimit {
-		maxSteps = MaxStepsLimit
+	if maxSteps > s.maxStepsLimit {
+		maxSteps = s.maxStepsLimit
 	}
 	if maxSteps < 1 {
 		maxSteps = 1
@@ -388,9 +489,49 @@ func (s *Service) StartRun(ctx context.Context, actor string, challengeID int64,
 	status := s.manager.Status()
 	run.Model = status.Model
 	run.ProfileName = status.ProfileName
+	// Local challenge services make loopback targets part of the approved scope.
+	if ch.Service != nil && len(ch.Service.Ports) > 0 {
+		auto := make([]db.ApprovedScopeEntry, 0, len(ch.Service.Ports)*2)
+		for _, p := range ch.Service.Ports {
+			auto = append(auto, db.ApprovedScopeEntry{Host: "127.0.0.1", Port: p, Protocol: "tcp"},
+				db.ApprovedScopeEntry{Host: "127.0.0.1", Port: p, Protocol: "http"})
+		}
+		newScope, added := addScopeEntries(run.ApprovedScope, auto)
+		run.ApprovedScope = newScope
+		if len(added) > 0 {
+			s.audit(ctx, actor, "solver.scope.auto_service", ch.ID, ch.Title, map[string]any{
+				"run_id": run.ID, "scope": scopeStrings(added),
+			})
+		}
+	}
 	_ = s.store.UpdateSolverRun(ctx, run)
+	// Deterministic artifact triage runs before the first model call and is
+	// stored as a non-budget step so the prompt carries the facts up front.
+	triageOK := false
+	if dir, derr := s.challengeDir(ch.ID); derr != nil {
+		logbuf.Warnf("solver", "run #%d triage skipped: %v", run.ID, derr)
+	} else {
+		if copied := prepareELFSupport(dir, ch.Files); len(copied) > 0 {
+			logbuf.Infof("solver", "run #%d copied ELF runtime support into workspace: %v", run.ID, copied)
+		}
+		tctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		triageOut, _, terr := runTriage(tctx, dir)
+		cancel()
+		tstep := db.SolverStep{RunID: run.ID, StepNumber: 0, Kind: "triage", Action: "triage",
+			Output: truncateText(triageOut, MaxOutputBytes)}
+		if terr != nil {
+			tstep.Error = terr.Error()
+			tstep.Output = "triage failed: " + terr.Error()
+		} else {
+			triageOK = true
+		}
+		if _, serr := s.store.AddSolverStep(ctx, tstep); serr != nil {
+			logbuf.Warnf("solver", "run #%d save triage step failed: %v", run.ID, serr)
+		}
+	}
 	s.audit(ctx, actor, "solver.run.start", ch.ID, ch.Title, map[string]any{
 		"run_id": run.ID, "max_steps": maxSteps, "model": status.Model, "profile": status.ProfileName,
+		"triage": triageOK,
 	})
 	logbuf.Infof("solver", "started run #%d for challenge #%d %q (max %d steps)", run.ID, ch.ID, ch.Title, maxSteps)
 	s.launch(run.ID)
@@ -472,8 +613,63 @@ func (s *Service) CancelRun(ctx context.Context, actor string, runID int64) (db.
 	return run, nil
 }
 
-// DecideApproval records a human decision on a network probe. Approved probes
-// run once with a bounded GET and then continue the autonomous loop.
+// ResumeRun resumes a paused, failed, exhausted, or cancelled run with a fresh
+// step budget delta. It refuses to create a second active run for a challenge.
+func (s *Service) ResumeRun(ctx context.Context, actor string, runID int64) (db.SolverRun, error) {
+	if !s.manager.Configured() {
+		return db.SolverRun{}, provider.ErrNotConfigured
+	}
+	run, err := s.store.GetSolverRun(ctx, runID)
+	if err != nil {
+		return db.SolverRun{}, err
+	}
+	previous := run.Status
+	switch run.Status {
+	case "paused", "failed", "exhausted", "cancelled":
+	default:
+		return db.SolverRun{}, ErrRunNotResumable
+	}
+	runs, lerr := s.store.ListSolverRuns(ctx, run.ChallengeID, 100)
+	if lerr != nil {
+		return db.SolverRun{}, lerr
+	}
+	for _, other := range runs {
+		if other.ID == run.ID {
+			continue
+		}
+		switch other.Status {
+		case "queued", "running", "awaiting_approval", "paused":
+			return db.SolverRun{}, db.ErrRunActive
+		}
+	}
+	delta := s.resumeStepDelta
+	if delta < 1 {
+		delta = 1
+	}
+	base := run.StepsUsed
+	if run.MaxSteps > base {
+		base = run.MaxSteps
+	}
+	run.MaxSteps = base + delta
+	run.Status = "queued"
+	run.Error = ""
+	run.FinishedAt = nil
+	run.PendingAction = ""
+	run.ApprovalID = nil
+	if err := s.store.UpdateSolverRun(ctx, run); err != nil {
+		return db.SolverRun{}, err
+	}
+	s.audit(ctx, actor, "solver.run.resume", run.ChallengeID, run.ChallengeTitle, map[string]any{
+		"run_id": run.ID, "previous_status": previous, "max_steps": run.MaxSteps, "steps_used": run.StepsUsed, "step_delta": delta,
+	})
+	logbuf.Infof("solver", "run #%d resumed from %s (max %d steps)", run.ID, previous, run.MaxSteps)
+	s.launch(run.ID)
+	return run, nil
+}
+
+// DecideApproval records a human decision on a network probe or session.
+// Approved actions run with their scope added to the run and then continue the
+// autonomous loop.
 func (s *Service) DecideApproval(ctx context.Context, actor string, approvalID int64, approve bool, note string) (db.RunApproval, error) {
 	note = strings.TrimSpace(note)
 	if len([]rune(note)) > 500 {
@@ -497,7 +693,7 @@ func (s *Service) DecideApproval(ctx context.Context, actor string, approvalID i
 	if !approve {
 		now := time.Now()
 		run.Status = "failed"
-		run.Error = "http_probe was rejected by a human reviewer"
+		run.Error = approval.Action + " was rejected by a human reviewer"
 		run.PendingAction = ""
 		run.ApprovalID = nil
 		run.FinishedAt = &now
@@ -514,7 +710,7 @@ func (s *Service) DecideApproval(ctx context.Context, actor string, approvalID i
 	}
 	var pending plan
 	if err := json.Unmarshal([]byte(run.PendingAction), &pending); err != nil ||
-		(pending.Action != "http_probe" && pending.Action != "tcp_probe") {
+		(pending.Action != "http_probe" && pending.Action != "tcp_probe" && pending.Action != "http_session" && pending.Action != "tcp_session") {
 		now := time.Now()
 		run.Status = "failed"
 		run.Error = "approved action payload was invalid"
@@ -523,12 +719,38 @@ func (s *Service) DecideApproval(ctx context.Context, actor string, approvalID i
 		_ = s.store.UpdateSolverRun(ctx, run)
 		return approval, nil
 	}
+	targets, serr := sessionScopeEntries(pending)
+	if serr != nil {
+		now := time.Now()
+		run.Status = "failed"
+		run.Error = "approved action scope was invalid: " + serr.Error()
+		run.PendingAction = ""
+		run.FinishedAt = &now
+		_ = s.store.UpdateSolverRun(ctx, run)
+		return approval, nil
+	}
+	newScope, added := addScopeEntries(run.ApprovedScope, targets)
+	run.ApprovedScope = newScope
+	if len(added) > 0 {
+		s.audit(ctx, actor, "solver.scope.approve", run.ChallengeID, fmt.Sprintf("run:%d", run.ID), map[string]any{
+			"run_id": run.ID, "approval_id": approval.ID, "scope": scopeStrings(added),
+		})
+	}
+	// Operator approval may arrive right as the browser tab closes. Run the
+	// approved action with a context that is not cancelled by the HTTP request
+	// ending, so an approved action still finishes and is persisted honestly.
+	execCtx := context.WithoutCancel(ctx)
 	start := time.Now()
 	var out string
-	if pending.Action == "tcp_probe" {
-		out, err = executeTCPProbe(ctx, pending)
-	} else {
-		out, err = executeHTTPProbe(ctx, pending)
+	switch pending.Action {
+	case "tcp_probe":
+		out, err = executeTCPProbe(execCtx, pending)
+	case "http_session":
+		out, err = executeHTTPSession(execCtx, pending)
+	case "tcp_session":
+		out, err = executeTCPSession(execCtx, pending)
+	default:
+		out, err = executeHTTPProbe(execCtx, pending)
 	}
 	step := db.SolverStep{
 		RunID: run.ID, StepNumber: run.StepsUsed, Kind: pending.Action, Action: pending.Action,
@@ -536,16 +758,16 @@ func (s *Service) DecideApproval(ctx context.Context, actor string, approvalID i
 	}
 	if err != nil {
 		step.Error = err.Error()
-		step.Output = pending.Action + " failed: " + err.Error()
+		step.Output = pending.Action + " failed: " + err.Error() + "\n" + out
 	}
-	_, _ = s.store.AddSolverStep(ctx, step)
+	_, _ = s.store.AddSolverStep(execCtx, step)
 	run.Status = "running"
 	run.PendingAction = ""
 	run.ApprovalID = nil
-	if err := s.store.UpdateSolverRun(ctx, run); err != nil {
+	if err := s.store.UpdateSolverRun(execCtx, run); err != nil {
 		return approval, err
 	}
-	logbuf.Infof("solver", "run #%d network probe #%d approved; continuing", run.ID, approval.ID)
+	logbuf.Infof("solver", "run #%d network action %q approval #%d approved; continuing", run.ID, pending.Action, approval.ID)
 	s.launch(run.ID)
 	return approval, nil
 }
@@ -580,7 +802,19 @@ func (s *Service) runLoop(ctx context.Context, runID int64) {
 		logbuf.Warnf("solver", "update run #%d failed: %v", runID, err)
 		return
 	}
-	client, ok := s.manager.CloneForRun(run.MaxSteps+4, s.maxTokens)
+	startCh, cerr := s.store.GetChallenge(ctx, run.ChallengeID)
+	if cerr != nil {
+		s.failRun(ctx, run.ID, "challenge no longer exists")
+		return
+	}
+	if _, serr := s.startChallengeService(ctx, startCh, run.ID); serr != nil {
+		s.audit(ctx, "solver", "solver.service.failed", startCh.ID, startCh.Title, map[string]any{"run_id": run.ID, "error": serr.Error()})
+		s.failRun(ctx, run.ID, "challenge service failed to start: "+serr.Error())
+		return
+	}
+	defer s.stopChallengeService(run.ID)
+	// Each step may use up to 1 initial model call + 2 parse-retry calls.
+	client, ok := s.manager.CloneForRun((run.MaxSteps+1)*3, s.maxTokens)
 	if !ok {
 		s.failRun(ctx, run.ID, provider.ErrNotConfigured.Error())
 		return
@@ -628,32 +862,44 @@ func (s *Service) runLoop(ctx context.Context, runID int64) {
 		}
 		files, _ := listWorkspaceFiles(dir)
 		steps, _ := s.store.ListSolverSteps(ctx, current.ID)
-		prompt := buildPrompt(ch, current, files, steps)
-		res, perr := client.Complete(ctx, prompt, 1600)
-		if perr != nil {
-			if ctx.Err() != nil || errors.Is(perr, context.Canceled) {
-				return
+		prompt := buildPrompt(ch, current, files, steps, dir, s.loadPlaybook(ch)) + s.servicePromptSection(current.ID)
+		completionTokens := s.completionTokens
+		if completionTokens == defaultCompletionTokens {
+			if profileMax := s.manager.MaxOutputTokens(); profileMax > 0 {
+				completionTokens = profileMax
 			}
-			s.failRun(ctx, current.ID, "model call failed: "+perr.Error())
+		}
+		planResult, planErr := requestValidPlan(ctx, client, prompt, completionTokens, fmt.Sprintf("run #%d step %d", current.ID, current.StepsUsed+1))
+		current.TotalTokens += planResult.Tokens
+		if ctx.Err() != nil || errors.Is(planErr, context.Canceled) {
+			if planResult.Tokens > 0 {
+				_ = s.store.UpdateSolverRun(context.Background(), current)
+			}
 			return
 		}
-		current.TotalTokens += res.TotalTokens
-		current.StepsUsed++
-		p, parseErr := parsePlan(res.Content)
-		if parseErr != nil {
+		if planErr != nil && !errors.Is(planErr, errPlanUnparseable) {
+			s.failRun(ctx, current.ID, "model call failed: "+planErr.Error())
+			return
+		}
+		// Parse-before-count: the step budget is only charged once a valid
+		// action is parsed, or after all parse-retry attempts still fail.
+		if errors.Is(planErr, errPlanUnparseable) {
+			current.StepsUsed++
 			_, _ = s.store.AddSolverStep(ctx, db.SolverStep{
 				RunID: current.ID, StepNumber: current.StepsUsed, Kind: "plan", Action: "",
-				Output: truncateText(res.Content, 1500), Tokens: res.TotalTokens, Error: parseErr.Error(),
+				Output: truncateText(planResult.Raw, 4000), Tokens: planResult.Tokens, Error: planResult.ParseErr.Error(),
 			})
 			if err := s.store.UpdateSolverRun(ctx, current); err != nil {
 				return
 			}
-			logbuf.Warnf("solver", "run #%d step %d invalid plan: %v", current.ID, current.StepsUsed, parseErr)
+			logbuf.Warnf("solver", "run #%d step %d unparseable reply after %d attempts: %v", current.ID, current.StepsUsed, planResult.Attempts, planResult.ParseErr)
 			continue
 		}
+		current.StepsUsed++
+		p := planResult.Plan
 		_, _ = s.store.AddSolverStep(ctx, db.SolverStep{
 			RunID: current.ID, StepNumber: current.StepsUsed, Kind: "plan", Thought: p.Thought,
-			Action: p.Action, Input: planInput(p), Tokens: res.TotalTokens,
+			Action: p.Action, Input: planInput(p), Tokens: planResult.Tokens,
 		})
 		start := time.Now()
 		out := s.executeAction(ctx, ch, current, dir, p)
@@ -709,6 +955,43 @@ func (s *Service) runLoop(ctx context.Context, runID int64) {
 	}
 }
 
+type planRequestResult struct {
+	Plan     plan
+	Tokens   int
+	Raw      string
+	ParseErr error
+	Attempts int
+}
+
+// requestValidPlan calls the model and parses its reply. Invalid JSON is
+// retried up to maxPlanParseRetries times with the parse error appended to the
+// prompt. Every raw reply is logged in full to logbuf for diagnosis.
+func requestValidPlan(ctx context.Context, client *provider.Client, basePrompt string, maxTokens int, logPrefix string) (planRequestResult, error) {
+	var result planRequestResult
+	prompt := basePrompt
+	for attempt := 0; attempt <= maxPlanParseRetries; attempt++ {
+		res, err := client.Complete(ctx, prompt, maxTokens)
+		result.Attempts++
+		result.Tokens += res.TotalTokens
+		result.Raw = res.Content
+		if err != nil {
+			return result, err
+		}
+		p, parseErr := parsePlan(res.Content)
+		if parseErr == nil {
+			result.Plan = p
+			result.ParseErr = nil
+			return result, nil
+		}
+		result.ParseErr = parseErr
+		logbuf.Warnf("solver", "%s attempt %d/%d invalid plan: %v; raw reply:\n%s", logPrefix, attempt+1, maxPlanParseRetries+1, parseErr, res.Content)
+		if attempt < maxPlanParseRetries {
+			prompt = basePrompt + "\n\nprevious reply was invalid JSON: " + parseErr.Error() + "\nReply with ONE valid JSON action object matching the allowed shapes, and nothing else.\n"
+		}
+	}
+	return result, errPlanUnparseable
+}
+
 func planInput(p plan) string {
 	if p.Action == "write_file" {
 		b, _ := json.Marshal(map[string]any{"path": p.Path, "bytes": len(p.Content), "preview": truncateText(p.Content, 300)})
@@ -741,6 +1024,18 @@ func planInput(p plan) string {
 	}
 	if p.Action == "search_files" {
 		b, _ := json.Marshal(map[string]any{"query": p.Query, "path": p.Path})
+		return string(b)
+	}
+	if p.Action == "add_note" {
+		b, _ := json.Marshal(map[string]any{"chars": len([]rune(p.Text)), "preview": truncateText(p.Text, 200)})
+		return string(b)
+	}
+	if p.Action == "http_session" {
+		b, _ := json.Marshal(map[string]any{"method": p.Method, "urls": p.Urls, "url": p.URL, "headers": p.Headers})
+		return string(b)
+	}
+	if p.Action == "tcp_session" {
+		b, _ := json.Marshal(map[string]any{"host": p.Host, "port": p.Port, "framing": p.Framing, "exchanges": len(p.Exchanges)})
 		return string(b)
 	}
 	if p.Path != "" {
@@ -790,9 +1085,24 @@ func (s *Service) executeAction(ctx context.Context, ch db.Challenge, run db.Sol
 			return actionOutcome{kind: "search_files", output: "search failed", errText: err.Error()}
 		}
 		return actionOutcome{kind: "search_files", output: out}
+	case "add_note":
+		entry, size, err := addWorkspaceNote(dir, p.Text, run.StepsUsed)
+		if err != nil {
+			return actionOutcome{kind: "add_note", output: "note failed", errText: err.Error()}
+		}
+		return actionOutcome{kind: "add_note", output: fmt.Sprintf("saved note to %s (%d bytes in notes.md): %s", notesRelPath, size, truncateText(strings.TrimSpace(entry), 300))}
+	case "read_notes":
+		notes, err := readWorkspaceNotes(dir)
+		if err != nil {
+			return actionOutcome{kind: "read_notes", output: "read notes failed", errText: err.Error()}
+		}
+		if strings.TrimSpace(notes) == "" {
+			notes = "(no notes yet)"
+		}
+		return actionOutcome{kind: "read_notes", output: notes}
 	case "run_python":
 		timeout := time.Duration(p.TimeoutSeconds) * time.Second
-		out, code, err := runPython(ctx, dir, p.Path, p.Args, timeout)
+		out, code, err := runPython(ctx, dir, p.Path, p.Args, timeout, s.localServiceActive(run.ID))
 		if err != nil {
 			return actionOutcome{kind: "run_python", output: truncateText(out, MaxOutputBytes), errText: err.Error()}
 		}
@@ -803,7 +1113,7 @@ func (s *Service) executeAction(ctx context.Context, ch db.Challenge, run db.Sol
 		return actionOutcome{kind: "run_python", output: fmt.Sprintf("exit_code=%d\n%s", code, body)}
 	case "run_command":
 		timeout := time.Duration(p.TimeoutSeconds) * time.Second
-		out, code, err := runCommand(ctx, dir, p.Command, timeout)
+		out, code, err := runCommand(ctx, dir, p.Command, timeout, s.localServiceActive(run.ID))
 		if err != nil {
 			return actionOutcome{kind: "run_command", output: truncateText(out, MaxOutputBytes), errText: err.Error()}
 		}
@@ -821,9 +1131,10 @@ func (s *Service) executeAction(ctx context.Context, ch db.Challenge, run db.Sol
 			return actionOutcome{kind: "http_probe", output: "invalid HTTP probe", errText: err.Error()}
 		}
 		p.Method, p.Headers, p.Body = method, headers, body
+		scopeEntries, _ := sessionScopeEntries(p)
 		payload := db.MarshalRunPayload(map[string]any{
 			"url": p.URL, "method": p.Method, "headers": p.Headers, "body": p.Body,
-			"thought": p.Thought, "run_id": run.ID,
+			"scope": scopeStrings(scopeEntries), "thought": p.Thought, "run_id": run.ID,
 		})
 		approval, err := s.store.CreateRunApproval(ctx, ch.ID, run.ID, "network_probe", payload)
 		if err != nil {
@@ -843,9 +1154,10 @@ func (s *Service) executeAction(ctx context.Context, ch db.Challenge, run db.Sol
 			return actionOutcome{kind: "tcp_probe", output: "invalid TCP probe", errText: err.Error()}
 		}
 		p.Host, p.Port, p.Data = host, port, data
+		scopeEntries, _ := sessionScopeEntries(p)
 		payload := db.MarshalRunPayload(map[string]any{
 			"host": p.Host, "port": p.Port, "data": p.Data,
-			"thought": p.Thought, "run_id": run.ID,
+			"scope": scopeStrings(scopeEntries), "thought": p.Thought, "run_id": run.ID,
 		})
 		approval, err := s.store.CreateRunApproval(ctx, ch.ID, run.ID, "tcp_probe", payload)
 		if err != nil {
@@ -859,11 +1171,88 @@ func (s *Service) executeAction(ctx context.Context, ch db.Challenge, run db.Sol
 			kind: "approval", output: fmt.Sprintf("awaiting human approval #%d for TCP %s:%d", approval.ID, p.Host, p.Port),
 			approval: &approval, pendingAction: string(pending),
 		}
+	case "http_session":
+		if err := normalizeHTTPSessionPlan(&p); err != nil {
+			return actionOutcome{kind: "http_session", output: "invalid HTTP session", errText: err.Error()}
+		}
+		targets, terr := sessionScopeEntries(p)
+		if terr != nil {
+			return actionOutcome{kind: "http_session", output: "invalid HTTP session target", errText: terr.Error()}
+		}
+		if scopeContainsAll(run.ApprovedScope, targets) {
+			out, err := executeHTTPSession(ctx, p)
+			if err != nil {
+				return actionOutcome{kind: "http_session", output: truncateText(out, MaxOutputBytes), errText: err.Error()}
+			}
+			return actionOutcome{kind: "http_session", output: out}
+		}
+		payload := db.MarshalRunPayload(map[string]any{
+			"method": p.Method, "urls": p.Urls, "headers": p.Headers, "body": p.Body,
+			"scope": scopeStrings(targets), "thought": p.Thought, "run_id": run.ID, "outside_scope": true,
+		})
+		approval, err := s.store.CreateRunApproval(ctx, ch.ID, run.ID, "network_session", payload)
+		if err != nil {
+			return actionOutcome{kind: "http_session", output: "could not create approval", errText: err.Error()}
+		}
+		pending, _ := json.Marshal(p)
+		s.audit(ctx, "solver", "approval.request", ch.ID, fmt.Sprintf("approval:%d", approval.ID), map[string]any{
+			"approval_id": approval.ID, "run_id": run.ID, "action": "http_session", "scope": scopeStrings(targets),
+		})
+		return actionOutcome{
+			kind: "approval", output: fmt.Sprintf("awaiting human approval #%d for http_session targets outside approved scope: %s", approval.ID, strings.Join(scopeStrings(targets), ", ")),
+			approval: &approval, pendingAction: string(pending),
+		}
+	case "tcp_session":
+		if err := normalizeTCPSessionPlan(&p); err != nil {
+			return actionOutcome{kind: "tcp_session", output: "invalid TCP session", errText: err.Error()}
+		}
+		targets, terr := sessionScopeEntries(p)
+		if terr != nil {
+			return actionOutcome{kind: "tcp_session", output: "invalid TCP session target", errText: terr.Error()}
+		}
+		if scopeContainsAll(run.ApprovedScope, targets) {
+			out, err := executeTCPSession(ctx, p)
+			if err != nil {
+				return actionOutcome{kind: "tcp_session", output: truncateText(out, MaxOutputBytes), errText: err.Error()}
+			}
+			return actionOutcome{kind: "tcp_session", output: out}
+		}
+		payload := db.MarshalRunPayload(map[string]any{
+			"host": p.Host, "port": p.Port, "framing": p.Framing, "exchanges": len(p.Exchanges),
+			"scope": scopeStrings(targets), "thought": p.Thought, "run_id": run.ID, "outside_scope": true,
+		})
+		approval, err := s.store.CreateRunApproval(ctx, ch.ID, run.ID, "network_session", payload)
+		if err != nil {
+			return actionOutcome{kind: "tcp_session", output: "could not create approval", errText: err.Error()}
+		}
+		pending, _ := json.Marshal(p)
+		s.audit(ctx, "solver", "approval.request", ch.ID, fmt.Sprintf("approval:%d", approval.ID), map[string]any{
+			"approval_id": approval.ID, "run_id": run.ID, "action": "tcp_session", "scope": scopeStrings(targets),
+		})
+		return actionOutcome{
+			kind: "approval", output: fmt.Sprintf("awaiting human approval #%d for tcp_session target outside approved scope: %s", approval.ID, strings.Join(scopeStrings(targets), ", ")),
+			approval: &approval, pendingAction: string(pending),
+		}
 	case "submit":
 		return s.handleSubmit(ctx, ch, run, dir, p)
 	default:
 		return actionOutcome{kind: p.Action, output: "unsupported action", errText: "unsupported action"}
 	}
+}
+
+// flagMatchesFormat checks a candidate against the challenge's explicit
+// FlagRegex, or the default flag format when no FlagRegex is configured.
+func flagMatchesFormat(ch db.Challenge, flag string) (bool, error) {
+	re := defaultFlagRe
+	if strings.TrimSpace(ch.FlagRegex) != "" {
+		compiled, err := regexp.Compile(ch.FlagRegex)
+		if err != nil {
+			return false, fmt.Errorf("flag_regex is invalid: %w", err)
+		}
+		// A challenge-level FlagRegex fully overrides the default format.
+		re = compiled
+	}
+	return re.MatchString(flag), nil
 }
 
 func (s *Service) handleSubmit(ctx context.Context, ch db.Challenge, run db.SolverRun, dir string, p plan) actionOutcome {
@@ -891,14 +1280,22 @@ func (s *Service) handleSubmit(ctx context.Context, ch db.Challenge, run db.Solv
 			return actionOutcome{kind: "submit", output: "Submitted flag did not match the expected flag. Re-examine your evidence and try again."}
 		}
 	} else {
-		re := defaultFlagRe
-		if strings.TrimSpace(ch.FlagRegex) != "" {
-			if compiled, err := regexp.Compile(ch.FlagRegex); err == nil {
-				re = compiled
-			}
+		ok, rerr := flagMatchesFormat(ch, flag)
+		if rerr != nil {
+			return actionOutcome{kind: "submit", output: "challenge flag format is invalid", errText: rerr.Error()}
 		}
-		if !re.MatchString(flag) {
+		if !ok {
 			return actionOutcome{kind: "submit", output: "Submitted candidate does not match the challenge flag format. Keep working and submit a real flag."}
+		}
+		if s.verifier != nil && ch.PlatformID != nil && strings.TrimSpace(ch.RemoteID) != "" {
+			ok, verr := s.verifier.AttemptFlag(ctx, *ch.PlatformID, ch.RemoteID, flag)
+			if verr != nil {
+				return actionOutcome{kind: "submit", output: "Platform flag verification failed: " + verr.Error(), errText: verr.Error()}
+			}
+			if !ok {
+				return actionOutcome{kind: "submit", output: "The platform rejected that flag. Re-examine your evidence and try again."}
+			}
+			verified = true
 		}
 	}
 	writeup := buildWriteup(ch, run, steps, p, flag, files, dir)
@@ -907,7 +1304,11 @@ func (s *Service) handleSubmit(ctx context.Context, ch db.Challenge, run db.Solv
 	}
 	if verified {
 		if summary == "" {
-			summary = "Flag verified against the stored expected flag; writeup and PoC saved."
+			if ch.ExpectedFlag == "" {
+				summary = "Flag verified by the connected platform; writeup and PoC saved."
+			} else {
+				summary = "Flag verified against the stored expected flag; writeup and PoC saved."
+			}
 		}
 		return actionOutcome{
 			kind: "submit", output: "FLAG VERIFIED. Writeup saved to writeup.md.",
@@ -927,8 +1328,11 @@ func (s *Service) handleSubmit(ctx context.Context, ch db.Challenge, run db.Solv
 func buildWriteup(ch db.Challenge, run db.SolverRun, steps []db.SolverStep, p plan, flag string, files []string, dir string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# %s — Solver Writeup\n\n", ch.Title)
-	fmt.Fprintf(&b, "- Category: %s\n- Difficulty: %s\n- Run: #%d\n- Model: %s\n- Steps: %d/%d\n- Flag: `%s`\n\n", ch.Category, ch.Difficulty, run.ID, run.Model, run.StepsUsed, run.MaxSteps, flag)
-	b.WriteString("## Challenge\n\n")
+	fmt.Fprintf(&b, "- Category: %s\n- Difficulty: %s\n- Run: #%d\n- Model: %s\n- Steps: %d/%d\n- Flag: `%s`\n", ch.Category, ch.Difficulty, run.ID, run.Model, run.StepsUsed, run.MaxSteps, flag)
+	if ch.PlatformName != "" || ch.SourceURL != "" {
+		fmt.Fprintf(&b, "- Source: %s %s\n", ch.PlatformName, ch.SourceURL)
+	}
+	b.WriteString("\n## Challenge\n\n")
 	if strings.TrimSpace(ch.Description) != "" {
 		b.WriteString(ch.Description + "\n\n")
 	}

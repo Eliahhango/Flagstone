@@ -36,9 +36,14 @@ import { api, notifyRefresh, type RunDetail } from "@/lib/api";
 import { fmtTime } from "@/lib/utils";
 
 const ACTIVE_STATUSES = new Set(["queued", "running", "awaiting_approval"]);
+const RESUMABLE_STATUSES = new Set(["paused", "failed", "exhausted", "cancelled"]);
 
 function isActive(status?: string) {
   return !!status && ACTIVE_STATUSES.has(status);
+}
+
+function isResumable(status?: string) {
+  return !!status && RESUMABLE_STATUSES.has(status);
 }
 
 const STEP_LABELS: Record<string, string> = {
@@ -51,6 +56,11 @@ const STEP_LABELS: Record<string, string> = {
   run_command: "shell sandbox",
   http_probe: "HTTP probe",
   tcp_probe: "TCP probe",
+  http_session: "HTTP session",
+  tcp_session: "TCP session",
+  add_note: "add note",
+  read_notes: "read notes",
+  triage: "artifact triage",
   approval: "approval",
   submit: "submit",
 };
@@ -72,6 +82,10 @@ export default function SolverPage() {
   const [detailError, setDetailError] = React.useState("");
   const [cancelBusy, setCancelBusy] = React.useState(false);
   const [cancelError, setCancelError] = React.useState("");
+  const [resumeBusy, setResumeBusy] = React.useState(false);
+  const [resumeError, setResumeError] = React.useState("");
+  const [notesText, setNotesText] = React.useState("");
+  const [notesError, setNotesError] = React.useState("");
 
   const [previewPath, setPreviewPath] = React.useState("");
   const [previewContent, setPreviewContent] = React.useState("");
@@ -115,6 +129,7 @@ export default function SolverPage() {
     setDetailLoading(true);
     setDetailError("");
     setCancelError("");
+    setResumeError("");
     api
       .getRun(selectedRunId)
       .then((d) => {
@@ -130,6 +145,31 @@ export default function SolverPage() {
       alive = false;
     };
   }, [selectedRunId]);
+
+  // Notes viewer: load notes.md when the workspace has one.
+  React.useEffect(() => {
+    if (!selectedRunId || !detail || detail.run.id !== selectedRunId) return;
+    if (!detail.files.includes("notes.md")) {
+      setNotesText("");
+      setNotesError("");
+      return;
+    }
+    let alive = true;
+    api
+      .readRunFile(selectedRunId, "notes.md")
+      .then((text) => {
+        if (alive) {
+          setNotesText(text);
+          setNotesError("");
+        }
+      })
+      .catch((err) => {
+        if (alive) setNotesError(err instanceof Error ? err.message : "Could not load notes.md.");
+      });
+    return () => {
+      alive = false;
+    };
+  }, [selectedRunId, detail]);
 
   // Live polling only while the selected run is active.
   const selectedStatus = detail?.run.status;
@@ -187,6 +227,21 @@ export default function SolverPage() {
       setCancelError(err instanceof Error ? err.message : "Cancel failed.");
     } finally {
       setCancelBusy(false);
+    }
+  }
+
+  async function resumeRun() {
+    if (!selectedRunId) return;
+    setResumeBusy(true);
+    setResumeError("");
+    try {
+      await api.resumeRun(selectedRunId);
+      notifyRefresh();
+      await refreshSelected();
+    } catch (err) {
+      setResumeError(err instanceof Error ? err.message : "Resume failed.");
+    } finally {
+      setResumeBusy(false);
     }
   }
 
@@ -335,6 +390,7 @@ export default function SolverPage() {
           <div className="space-y-4 lg:col-span-8">
             {detailError ? <ErrorAlert message={detailError} onRetry={() => refreshSelected()} /> : null}
             {cancelError ? <ErrorAlert message={cancelError} /> : null}
+            {resumeError ? <ErrorAlert message={resumeError} /> : null}
             {detailLoading && !detail ? (
               <TableSkeleton rows={8} />
             ) : run ? (
@@ -366,6 +422,11 @@ export default function SolverPage() {
                       {isActive(run.status) ? (
                         <Button size="sm" variant="destructive" onClick={cancelRun} disabled={cancelBusy}>
                           <Square /> {cancelBusy ? "Cancelling…" : "Cancel run"}
+                        </Button>
+                      ) : null}
+                      {isResumable(run.status) ? (
+                        <Button size="sm" variant="outline" onClick={resumeRun} disabled={resumeBusy}>
+                          <Play /> {resumeBusy ? "Resuming…" : "Resume run"}
                         </Button>
                       ) : null}
                     </div>
@@ -404,6 +465,21 @@ export default function SolverPage() {
                       </div>
                     </div>
 
+                    {run.approved_scope && run.approved_scope.length > 0 ? (
+                      <div>
+                        <p className="text-muted-foreground mb-1 font-medium text-xs uppercase tracking-wide">
+                          Approved network scope
+                        </p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {run.approved_scope.map((s) => (
+                            <Badge key={`${s.protocol}://${s.host}:${s.port}`} variant="outline" className="font-mono text-[10px]">
+                              {s.protocol}://{s.host}:{s.port}
+                            </Badge>
+                          ))}
+                        </div>
+                      </div>
+                    ) : null}
+
                     {run.instructions ? (
                       <div>
                         <p className="text-muted-foreground mb-1 font-medium text-xs uppercase tracking-wide">
@@ -429,9 +505,9 @@ export default function SolverPage() {
                         <AlertTitle>Waiting for human approval</AlertTitle>
                         <AlertDescription className="space-y-2">
                           <p>
-                            The solver requested a network probe
-                            {run.approval_id ? ` (approval #${run.approval_id})` : ""}. Nothing leaves the server until
-                            a human approves the exact URL.
+                            The solver requested a network action
+                            {run.approval_id ? ` (approval #${run.approval_id})` : ""}. Targets outside the approved scope
+                            wait for a human decision.
                           </p>
                           <Button size="xs" variant="outline" asChild>
                             <Link href="/approvals">Review pending approvals</Link>
@@ -464,6 +540,24 @@ export default function SolverPage() {
                         </Button>
                       </div>
                     ) : null}
+                  </CardContent>
+                </Card>
+
+                <Card>
+                  <CardHeader>
+                    <CardTitle className="text-base">Agent notes</CardTitle>
+                    <CardDescription>Durable notes persisted in workspace notes.md and injected (last ~4KB) into every prompt.</CardDescription>
+                  </CardHeader>
+                  <CardContent>
+                    {notesError ? (
+                      <ErrorAlert message={notesError} />
+                    ) : notesText ? (
+                      <pre className="max-h-72 overflow-auto whitespace-pre-wrap rounded-md bg-muted/40 p-2 font-mono text-xs">
+                        {notesText}
+                      </pre>
+                    ) : (
+                      <p className="text-muted-foreground text-sm">No notes recorded yet.</p>
+                    )}
                   </CardContent>
                 </Card>
 

@@ -3,6 +3,7 @@ import {
   ClipboardList,
   Crosshair,
   Flag,
+  Globe,
   LayoutDashboard,
   ScrollText,
   Settings2,
@@ -30,6 +31,7 @@ export const sidebarItems: NavGroup[] = [
     items: [
       { id: "dashboard", title: "Dashboard", url: "/dashboard", icon: LayoutDashboard },
       { id: "challenges", title: "Challenges", url: "/challenges", icon: Flag },
+      { id: "platforms", title: "Platforms", url: "/platforms", icon: Globe },
       { id: "solver", title: "Solver runs", url: "/solver", icon: Terminal },
       { id: "approvals", title: "Approvals", url: "/approvals", icon: ClipboardList },
     ],
