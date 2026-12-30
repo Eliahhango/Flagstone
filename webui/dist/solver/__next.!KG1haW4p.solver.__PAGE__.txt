@@ -1,8 +1,8 @@
 1:"$Sreact.fragment"
-3:"static/chunks/514-791403bbe63a64e3.js"
+3:"static/chunks/514-955d2838152adaa4.js"
 4:"static/chunks/41-62390c76f81fe919.js"
-5:"static/chunks/601-79828f0e676e7229.js"
-6:"static/chunks/623-7fa8f86735eb9ef3.js"
+5:"static/chunks/601-9cb57a2f3e5d5e9a.js"
+6:"static/chunks/623-165e6e596c86cb5a.js"
 7:"static/chunks/app/layout-5215bc883b008bc6.js"
 8:I[872,["514","$3","41","$4","601","$5","623","$6","177","$7"],"TooltipProvider"]
 9:"PreferencesProvider"
@@ -11,13 +11,13 @@ b:I[7121,[],""]
 c:I[4581,[],""]
 10:"ClientSegmentRoot"
 11:I[8616,[],"$10"]
-12:"static/chunks/143-a0676ae9d9988158.js"
-13:"static/chunks/500-fc3b64d9ff4a32a7.js"
+12:"static/chunks/143-0328cc34c24d7f26.js"
+13:"static/chunks/500-4af1453abe7ff604.js"
 14:"static/chunks/854-2438e6455fdb526c.js"
 15:"static/chunks/716-cc5f32d0f9e1725f.js"
 16:"static/chunks/59-9b0471ddc614d2b1.js"
 17:"static/chunks/232-e6caa9e5e99fbf92.js"
-18:"static/chunks/app/(main)/layout-1e1a83a2660b701e.js"
+18:"static/chunks/app/(main)/layout-01cf1d49ad376c13.js"
 19:I[5222,["514","$3","41","$4","143","$12","601","$5","500","$13","854","$14","716","$15","59","$16","623","$6","232","$17","76","$18"],"default"]
 26:"ViewportBoundary"
 27:I[484,[],"$26"]
@@ -57,30 +57,29 @@ c:I[4581,[],""]
 23:[["children",{"s":"__PAGE__","h":160,"d":{"r":"$L24","p":"$@25","v":null,"s":"$e"}}]]
 1f:[["children",{"s":"solver","h":96,"d":{"r":"$L20","p":"$@21","v":"$22","s":"$e"},"c":"$Q23"}]]
 f:[["children",{"s":"(main)","h":96,"d":{"r":["$","$1","c",{"children":[null,["$","$L11",null,{"Component":"$19","slots":{"children":["$","$Lb",null,{"parallelRouterKey":"children","template":"$L1a","notFound":[["$L1b","$L1c"],[]]}]},"serverProvidedParams":{"params":{},"promises":["$@1d"]}}]]}],"p":"$@1e","v":null,"s":"$e"},"c":"$Q1f"}]]
-0:{"t":{"t":{"s":"","h":80,"d":{"r":["$","$1","c",{"children":[[["$","link","0",{"rel":"stylesheet","href":"/_next/static/css/0aad702edab6376e.css","precedence":"next"}],["$","link","1",{"rel":"stylesheet","href":"/_next/static/css/2ef2d7ad8e41fcaa.css","precedence":"next"}]],["$","html",null,{"lang":"en","data-theme-mode":"light","data-theme-preset":"default","data-content-layout":"full-width","data-navbar-style":"sticky","data-sidebar-variant":"floating","data-sidebar-collapsible":"icon","data-font":"geist","suppressHydrationWarning":true,"children":[["$","head",null,{"children":["$","script",null,{"dangerouslySetInnerHTML":{"__html":"$2"}}]}],["$","body",null,{"className":"__variable_4355dc __variable_408b50 min-h-screen antialiased","children":["$","$L8",null,{"children":["$","$La",null,{"children":["$","$Lb",null,{"parallelRouterKey":"children","template":["$","$Lc",null,{}],"notFound":[[["$","title",null,{"children":"404: This page could not be found."}],["$","div",null,{"style":{"fontFamily":"system-ui,\"Segoe UI\",Roboto,Helvetica,Arial,sans-serif,\"Apple Color Emoji\",\"Segoe UI Emoji\"","height":"100vh","textAlign":"center","display":"flex","flexDirection":"column","alignItems":"center","justifyContent":"center"},"children":["$","div",null,{"children":[["$","style",null,{"dangerouslySetInnerHTML":{"__html":"body{color:#000;background:#fff;margin:0}.next-error-h1{border-right:1px solid rgba(0,0,0,.3)}@media (prefers-color-scheme:dark){body{color:#fff;background:#000}.next-error-h1{border-right:1px solid rgba(255,255,255,.3)}}"}}],["$","h1",null,{"className":"next-error-h1","style":{"display":"inline-block","margin":"0 20px 0 0","padding":"0 23px 0 0","fontSize":24,"fontWeight":500,"verticalAlign":"top","lineHeight":"49px"},"children":404}],["$","div",null,{"style":{"display":"inline-block"},"children":["$","h2",null,{"style":{"fontSize":14,"fontWeight":400,"lineHeight":"49px","margin":0},"children":"This page could not be found."}]}]]}]}]],[]]}]}]}]}]]}]]}],"p":"$@d","v":null,"s":"$e"},"c":"$Qf"},"h":{"r":["$","$1","h",{"children":[null,["$","$L27",null,{"children":[["$","meta","0",{"charSet":"utf-8"}],["$","meta","1",{"name":"viewport","content":"width=device-width, initial-scale=1"}]]}],"$L28","$L29"]}],"p":"$@2a","v":null,"s":"$e"}},"a":"$@2b","u":"$@2c","b":"YN8DttsrGI5P3i0J1Zilz"}
-2d:I[1304,[],"ClientPageRoot"]
-2e:"static/chunks/485-e182123bfa17b9e9.js"
-2f:"static/chunks/app/(main)/solver/page-7ff1defad6880694.js"
-30:I[8048,["514","$3","41","$4","143","$12","500","$13","716","$15","485","$2e","167","$2f"],"default"]
-33:I[484,[],"OutletBoundary"]
-34:"$Sreact.suspense"
-36:"MetadataBoundary"
-37:I[484,[],"$36"]
+0:{"t":{"t":{"s":"","h":80,"d":{"r":["$","$1","c",{"children":[[["$","link","0",{"rel":"stylesheet","href":"/_next/static/css/0aad702edab6376e.css","precedence":"next"}],["$","link","1",{"rel":"stylesheet","href":"/_next/static/css/2ef2d7ad8e41fcaa.css","precedence":"next"}]],["$","html",null,{"lang":"en","data-theme-mode":"light","data-theme-preset":"default","data-content-layout":"full-width","data-navbar-style":"sticky","data-sidebar-variant":"floating","data-sidebar-collapsible":"icon","data-font":"geist","suppressHydrationWarning":true,"children":[["$","head",null,{"children":["$","script",null,{"dangerouslySetInnerHTML":{"__html":"$2"}}]}],["$","body",null,{"className":"__variable_4355dc __variable_408b50 min-h-screen antialiased","children":["$","$L8",null,{"children":["$","$La",null,{"children":["$","$Lb",null,{"parallelRouterKey":"children","template":["$","$Lc",null,{}],"notFound":[[["$","title",null,{"children":"404: This page could not be found."}],["$","div",null,{"style":{"fontFamily":"system-ui,\"Segoe UI\",Roboto,Helvetica,Arial,sans-serif,\"Apple Color Emoji\",\"Segoe UI Emoji\"","height":"100vh","textAlign":"center","display":"flex","flexDirection":"column","alignItems":"center","justifyContent":"center"},"children":["$","div",null,{"children":[["$","style",null,{"dangerouslySetInnerHTML":{"__html":"body{color:#000;background:#fff;margin:0}.next-error-h1{border-right:1px solid rgba(0,0,0,.3)}@media (prefers-color-scheme:dark){body{color:#fff;background:#000}.next-error-h1{border-right:1px solid rgba(255,255,255,.3)}}"}}],["$","h1",null,{"className":"next-error-h1","style":{"display":"inline-block","margin":"0 20px 0 0","padding":"0 23px 0 0","fontSize":24,"fontWeight":500,"verticalAlign":"top","lineHeight":"49px"},"children":404}],["$","div",null,{"style":{"display":"inline-block"},"children":["$","h2",null,{"style":{"fontSize":14,"fontWeight":400,"lineHeight":"49px","margin":0},"children":"This page could not be found."}]}]]}]}]],[]]}]}]}]}]]}]]}],"p":"$@d","v":null,"s":"$e"},"c":"$Qf"},"h":{"r":["$","$1","h",{"children":[null,["$","$L27",null,{"children":[["$","meta","0",{"charSet":"utf-8"}],["$","meta","1",{"name":"viewport","content":"width=device-width, initial-scale=1"}]]}],"$L28","$L29"]}],"p":"$@2a","v":null,"s":"$e"}},"u":"$@2b","b":"_728mFNqBlNODc1c90CXt"}
+2c:I[1304,[],"ClientPageRoot"]
+2d:"static/chunks/485-e182123bfa17b9e9.js"
+2e:"static/chunks/app/(main)/solver/page-2a0c8cf0b5bce97b.js"
+2f:I[8048,["514","$3","41","$4","143","$12","500","$13","716","$15","485","$2d","167","$2e"],"default"]
+32:I[484,[],"OutletBoundary"]
+33:"$Sreact.suspense"
+35:"MetadataBoundary"
+36:I[484,[],"$35"]
 1a:["$","$Lc",null,{}]
 1b:["$","title",null,{"children":"404: This page could not be found."}]
 1c:["$","div",null,{"style":"$0:t:t:d:r:props:children:1:props:children:1:props:children:props:children:props:children:props:notFound:0:1:props:style","children":["$","div",null,{"children":[["$","style",null,{"dangerouslySetInnerHTML":{"__html":"body{color:#000;background:#fff;margin:0}.next-error-h1{border-right:1px solid rgba(0,0,0,.3)}@media (prefers-color-scheme:dark){body{color:#fff;background:#000}.next-error-h1{border-right:1px solid rgba(255,255,255,.3)}}"}}],["$","h1",null,{"className":"next-error-h1","style":"$0:t:t:d:r:props:children:1:props:children:1:props:children:props:children:props:children:props:notFound:0:1:props:children:props:children:1:props:style","children":404}],["$","div",null,{"style":"$0:t:t:d:r:props:children:1:props:children:1:props:children:props:children:props:children:props:notFound:0:1:props:children:props:children:2:props:style","children":["$","h2",null,{"style":"$0:t:t:d:r:props:children:1:props:children:1:props:children:props:children:props:children:props:notFound:0:1:props:children:props:children:2:props:children:props:style","children":"This page could not be found."}]}]]}]}]
 1d:"$f:0:1:d:r:props:children:1:props:serverProvidedParams:params"
 20:["$","$1","c",{"children":[null,["$","$Lb",null,{"parallelRouterKey":"children","template":["$","$Lc",null,{}]}]]}]
-24:["$","$1","c",{"children":[["$","$L2d",null,{"Component":"$30","serverProvidedParams":{"searchParams":{},"params":"$f:0:1:d:r:props:children:1:props:serverProvidedParams:params","promises":["$@31","$@32"]}}],null,["$","$L33",null,{"children":["$","$34",null,{"name":"Next.MetadataOutlet","children":"$@35"}]}]]}]
-28:["$","$L37",null,{"children":[["$","div",null,{"hidden":true,"children":["$","$34",null,{"name":"Next.Metadata","children":[["$","title","0",{"children":"Flagstone — Solve, verify, prove"}],["$","meta","1",{"name":"description","content":"Autonomous CTF challenge solver: confined tool execution, approval-gated network probes, verified flags, and full writeups."}]]}]}],null]}]
+24:["$","$1","c",{"children":[["$","$L2c",null,{"Component":"$2f","serverProvidedParams":{"searchParams":{},"params":"$f:0:1:d:r:props:children:1:props:serverProvidedParams:params","promises":["$@30","$@31"]}}],null,["$","$L32",null,{"children":["$","$33",null,{"name":"Next.MetadataOutlet","children":"$@34"}]}]]}]
+28:["$","$L36",null,{"children":[["$","div",null,{"hidden":true,"children":["$","$33",null,{"name":"Next.Metadata","children":[["$","title","0",{"children":"Flagstone — Solve, verify, prove"}],["$","meta","1",{"name":"description","content":"Autonomous CTF challenge solver: confined tool execution, approval-gated network probes, verified flags, and full writeups."}]]}]}],null]}]
 29:["$","meta",null,{"name":"next-size-adjust","content":""}]
 e:300
-31:{}
-32:"$f:0:1:d:r:props:children:1:props:serverProvidedParams:params"
-35:null
-2c:true
+30:{}
+31:"$f:0:1:d:r:props:children:1:props:serverProvidedParams:params"
+34:null
+2b:true
 e:C
-2b:0
 21:"$undefined"
 d:"$undefined"
 2a:"$undefined"
