@@ -18,8 +18,10 @@ import (
 var campaignPollInterval = 200 * time.Millisecond
 
 type campaignStartRequest struct {
-	MaxSteps    int `json:"max_steps"`
-	MaxAttempts int `json:"max_attempts"`
+	MaxSteps           int `json:"max_steps"`
+	MaxAttempts        int `json:"max_attempts"`
+	MaxTokens          int `json:"max_tokens"`
+	MaxDurationMinutes int `json:"max_duration_minutes"`
 }
 
 func (s *Server) handleListCampaigns(w http.ResponseWriter, r *http.Request) {
@@ -70,6 +72,24 @@ func (s *Server) handleStartCampaign(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "max_attempts must be 1-5")
 		return
 	}
+	if req.MaxTokens < 0 || req.MaxDurationMinutes < 0 {
+		writeErr(w, http.StatusBadRequest, "max_tokens and max_duration_minutes must not be negative")
+		return
+	}
+	maxTokens := req.MaxTokens
+	if maxTokens == 0 {
+		maxTokens = s.cfg.CampaignMaxTokens
+	}
+	if maxTokens > 100000000 {
+		maxTokens = 100000000
+	}
+	maxDuration := req.MaxDurationMinutes
+	if maxDuration == 0 {
+		maxDuration = s.cfg.CampaignMaxDurationMinutes
+	}
+	if maxDuration > 43200 {
+		maxDuration = 43200
+	}
 	if !s.provider.Configured() {
 		writeErr(w, http.StatusServiceUnavailable, "LLM provider is not configured; add a model connection before starting a campaign")
 		return
@@ -88,6 +108,7 @@ func (s *Server) handleStartCampaign(w http.ResponseWriter, r *http.Request) {
 	}
 	campaign, err := s.store.CreatePlatformCampaign(r.Context(), db.PlatformCampaign{
 		PlatformID: platformID, Status: "queued", MaxSteps: maxSteps, MaxAttempts: maxAttempts,
+		MaxTokens: maxTokens, MaxDurationMinutes: maxDuration,
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "create campaign failed")
@@ -95,6 +116,7 @@ func (s *Server) handleStartCampaign(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auditPlatform(r.Context(), "platform.campaign.start", p, map[string]any{
 		"campaign_id": campaign.ID, "max_steps": maxSteps, "max_attempts": maxAttempts,
+		"max_tokens": maxTokens, "max_duration_minutes": maxDuration,
 	})
 	s.launchCampaign(campaign.ID, p)
 	writeJSON(w, http.StatusCreated, map[string]any{"campaign": campaign})
@@ -139,6 +161,10 @@ func (s *Server) prepareCampaignResume(ctx context.Context, campaign db.Platform
 	s.campaignMu.Unlock()
 	s.auditPlatform(ctx, action, p, map[string]any{
 		"campaign_id": campaign.ID, "max_steps": campaign.MaxSteps, "max_attempts": campaign.MaxAttempts,
+		"max_tokens": campaign.MaxTokens, "max_duration_minutes": campaign.MaxDurationMinutes,
+	})
+	s.notifier.Notify(ctx, "campaign.resumed", map[string]any{
+		"campaign_id": campaign.ID, "platform_id": p.ID, "max_steps": campaign.MaxSteps, "max_attempts": campaign.MaxAttempts,
 	})
 	s.launchCampaign(campaign.ID, p)
 	return campaign, p, nil
@@ -345,6 +371,25 @@ func (s *Server) finishCampaign(id int64, status, errText, header string) {
 		"failed": c.Failed, "skipped": c.Skipped, "error": truncateRunes(errText, 500),
 	})
 	logbuf.Infof("campaign", "campaign #%d %s: total=%d solved=%d failed=%d skipped=%d", id, status, c.Total, c.Solved, c.Failed, c.Skipped)
+	s.notifier.Notify(ctx, "campaign."+status, map[string]any{
+		"campaign_id": id, "platform_id": c.PlatformID, "status": status,
+		"total": c.Total, "solved": c.Solved, "failed": c.Failed, "skipped": c.Skipped,
+		"tokens": c.TotalTokens, "error": truncateRunes(errText, 500),
+	})
+}
+
+// campaignLimitReason reports why a campaign must stop, or an empty string.
+func (s *Server) campaignLimitReason(c *db.PlatformCampaign) string {
+	if c.MaxTokens > 0 && c.TotalTokens >= c.MaxTokens {
+		return fmt.Sprintf("campaign token budget exhausted (%d/%d)", c.TotalTokens, c.MaxTokens)
+	}
+	if c.MaxDurationMinutes > 0 && c.StartedAt != nil {
+		deadline := c.StartedAt.Add(time.Duration(c.MaxDurationMinutes) * time.Minute)
+		if !time.Now().Before(deadline) {
+			return fmt.Sprintf("campaign time limit exceeded (%d minutes)", c.MaxDurationMinutes)
+		}
+	}
+	return ""
 }
 
 func truncateRunes(s string, max int) string {
@@ -405,9 +450,13 @@ func (s *Server) runCampaign(ctx context.Context, campaignID int64, p db.Platfor
 		return
 	}
 
-	for _, rem := range unsolved {
+	for idx, rem := range unsolved {
 		if ctx.Err() != nil {
 			s.finishCampaign(campaignID, s.campaignInterruptedStatus(campaignID), s.campaignInterruptedError(campaignID), s.campaignInterruptedHeader(campaignID))
+			return
+		}
+		if reason := s.campaignLimitReason(&campaign); reason != "" {
+			s.finishCampaign(campaignID, "failed", reason, "Campaign stopped: "+reason+".")
 			return
 		}
 		campaign.CurrentRemoteID = rem.RemoteID
@@ -445,6 +494,10 @@ func (s *Server) runCampaign(ctx context.Context, campaignID int64, p db.Platfor
 		}
 		campaign.Summary = truncateRunes(campaign.Summary+line, 16000)
 		s.saveCampaign(campaign)
+		if reason := s.campaignLimitReason(&campaign); reason != "" && (idx < len(unsolved)-1 || res.kind != "solved") {
+			s.finishCampaign(campaignID, "failed", reason, "Campaign stopped: "+reason+".")
+			return
+		}
 	}
 	header := fmt.Sprintf("Campaign completed: %d solved, %d failed, %d skipped of %d unsolved challenge(s).",
 		campaign.Solved, campaign.Failed, campaign.Skipped, campaign.Total)
@@ -553,6 +606,7 @@ func (s *Server) runCampaignChallenge(ctx context.Context, campaign *db.Platform
 		runID := run.ID
 		campaign.CurrentRunID = &runID
 		s.saveCampaign(*campaign)
+		trackedTokens := run.TotalTokens
 		var nextResumeRunID int64
 
 		// Wait for the run to reach a terminal state. Waiting for human
@@ -578,6 +632,17 @@ func (s *Server) runCampaignChallenge(ctx context.Context, campaign *db.Platform
 				if campaign.Status != "waiting_approval" {
 					campaign.Status = "waiting_approval"
 					s.saveCampaign(*campaign)
+				}
+			}
+			if cur.TotalTokens > trackedTokens {
+				campaign.TotalTokens += cur.TotalTokens - trackedTokens
+				trackedTokens = cur.TotalTokens
+				s.saveCampaign(*campaign)
+			}
+			if !campaignTerminalRunStatus(cur.Status) && !s.isShuttingDown() && !s.campaignPauseRequested(campaign.ID) {
+				if reason := s.campaignLimitReason(campaign); reason != "" {
+					_, _ = s.solver.CancelRun(context.Background(), authSubject, runID)
+					return campaignChallengeResult{kind: "failed", reason: reason}
 				}
 			}
 			if campaignTerminalRunStatus(cur.Status) {

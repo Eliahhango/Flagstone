@@ -19,6 +19,7 @@ import (
 
 	"github.com/Eliahhango/Flagstone/db"
 	"github.com/Eliahhango/Flagstone/logbuf"
+	"github.com/Eliahhango/Flagstone/notify"
 	"github.com/Eliahhango/Flagstone/provider"
 )
 
@@ -60,6 +61,7 @@ type Service struct {
 	resumeStepDelta  int
 	skillsDir        string
 	verifier         FlagVerifier
+	notifier         *notify.Notifier
 
 	sandboxMu    sync.RWMutex
 	baseDir      string
@@ -79,6 +81,9 @@ type Service struct {
 
 // SetFlagVerifier installs the optional platform verifier used on submit.
 func (s *Service) SetFlagVerifier(v FlagVerifier) { s.verifier = v }
+
+// SetNotifier installs the optional webhook notifier for approval events.
+func (s *Service) SetNotifier(n *notify.Notifier) { s.notifier = n }
 
 func New(store *db.DB, manager *provider.Manager, workspaceRoot string, defaultMaxSteps, maxTokens int) *Service {
 	if defaultMaxSteps <= 0 {
@@ -906,7 +911,11 @@ func (s *Service) DecideApproval(ctx context.Context, actor string, approvalID i
 	if !approve {
 		now := time.Now()
 		run.Status = "failed"
-		run.Error = approval.Action + " was rejected by a human reviewer"
+		if strings.HasPrefix(note, "approval timed out") {
+			run.Error = note
+		} else {
+			run.Error = approval.Action + " was rejected by a human reviewer"
+		}
 		run.PendingAction = ""
 		run.ApprovalID = nil
 		run.FinishedAt = &now
@@ -1202,6 +1211,12 @@ func (s *Service) runLoop(ctx context.Context, runID int64) {
 				logbuf.Warnf("solver", "run #%d save approval state failed: %v", current.ID, err)
 			}
 			logbuf.Infof("solver", "run #%d awaiting approval #%d for http_probe", current.ID, out.approval.ID)
+			if s.notifier != nil {
+				s.notifier.Notify(ctx, "approval.requested", map[string]any{
+					"approval_id": out.approval.ID, "run_id": current.ID, "challenge_id": ch.ID,
+					"challenge_title": ch.Title, "action": out.approval.Action,
+				})
+			}
 			return
 		}
 		if out.finalStatus != "" {

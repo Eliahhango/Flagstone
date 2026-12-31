@@ -286,6 +286,104 @@ func TestCampaignPauseKeepsRunResumable(t *testing.T) {
 	}
 }
 
+func TestApprovalTimeoutFailsRun(t *testing.T) {
+	e := setupEnv(t)
+	e.auth(t)
+
+	status, body := e.do(t, http.MethodPost, "/api/challenges", e.token, map[string]any{
+		"title": "Timeout approval", "category": "web", "description": "Probe the service.",
+		"expected_flag": "flag{timeout_ok}",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create challenge: %d %s", status, body)
+	}
+	challengeID := intFrom(decodeMap(t, body)["challenge"].(map[string]any)["id"])
+	_, fakeSrv := newFakeLLM(t, `{"thought":"Probe an external host.","action":"http_probe","url":"http://198.51.100.20:8080/flag"}`)
+	createFakeProfile(t, e, fakeSrv.URL)
+
+	status, body = e.do(t, http.MethodPost, fmt.Sprintf("/api/challenges/%d/runs", challengeID), e.token, map[string]any{"max_steps": 2})
+	if status != http.StatusAccepted {
+		t.Fatalf("start run: %d %s", status, body)
+	}
+	runID := intFrom(decodeMap(t, body)["run"].(map[string]any)["id"])
+	waitRun(t, e, runID, "awaiting_approval")
+	if n := e.srv.expireStaleApprovals(context.Background(), time.Now().Add(time.Hour)); n != 1 {
+		t.Fatalf("expected one expired approval, got %d", n)
+	}
+	res := waitRun(t, e, runID, "failed", "solved", "awaiting_approval")
+	run := res["run"].(map[string]any)
+	if run["status"] != "failed" || !strings.Contains(run["error"].(string), "approval timed out") {
+		t.Fatalf("expected timed-out approval to fail the run: %s", res)
+	}
+	if pending, err := e.store.ListRunApprovals(context.Background(), "pending", 20); err != nil || len(pending) != 0 {
+		t.Fatalf("timed-out approval must not stay pending: %v err=%v", pending, err)
+	}
+}
+
+func TestCampaignTokenBudgetStopsCampaign(t *testing.T) {
+	e := setupEnv(t)
+	e.auth(t)
+	campaignPollInterval = 25 * time.Millisecond
+
+	ctfd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/login" && r.Method == http.MethodGet:
+			_, _ = fmt.Fprint(w, `<html><input name="nonce" value="n-login"></html>`)
+		case r.URL.Path == "/login" && r.Method == http.MethodPost:
+			http.SetCookie(w, &http.Cookie{Name: "session", Value: "sess-ok", Path: "/"})
+			http.Redirect(w, r, "/challenges", http.StatusFound)
+		case r.URL.Path == "/challenges":
+			_, _ = fmt.Fprint(w, `<html><script>window.init={"csrfNonce":"n-api"}</script></html>`)
+		case r.URL.Path == "/api/v1/challenges":
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": []map[string]any{
+				{"id": 51, "name": "Budget target", "category": "misc", "value": 100, "solved_by_me": false},
+			}})
+		case r.URL.Path == "/api/v1/challenges/51":
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{
+				"id": 51, "name": "Budget target", "category": "misc", "value": 100, "description": "<p>Use the clue.</p>",
+			}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ctfd.Close()
+
+	status, body := e.do(t, http.MethodPost, "/api/platforms", e.token, map[string]any{
+		"name": "Budget CTFd", "kind": "ctfd", "base_url": ctfd.URL,
+		"username": "player", "password": "pw123", "auth_mode": "password",
+		"auto_submit": true, "flag_regex": `^flag\{[a-z0-9_]+\}$`,
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create platform: %d %s", status, body)
+	}
+	platformID := intFrom(decodeMap(t, body)["platform"].(map[string]any)["id"])
+	_, fakeSrv := newFakeLLM(t, `{"thought":"Save a note.","action":"add_note","text":"clue"}`)
+	createFakeProfile(t, e, fakeSrv.URL)
+
+	if status, _ := e.do(t, http.MethodPost, fmt.Sprintf("/api/platforms/%d/campaigns", platformID), e.token, map[string]any{"max_tokens": -1}); status != http.StatusBadRequest {
+		t.Fatalf("negative campaign budget should be 400, got %d", status)
+	}
+	status, body = e.do(t, http.MethodPost, fmt.Sprintf("/api/platforms/%d/campaigns", platformID), e.token, map[string]any{
+		"max_steps": 1, "max_attempts": 1, "max_tokens": 1, "max_duration_minutes": 5,
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("start campaign: %d %s", status, body)
+	}
+	created := decodeMap(t, body)["campaign"].(map[string]any)
+	if intFrom(created["max_tokens"]) != 1 || intFrom(created["max_duration_minutes"]) != 5 {
+		t.Fatalf("campaign budgets not persisted: %s", body)
+	}
+	campaignID := intFrom(created["id"])
+	res := waitCampaign(t, e, campaignID, "failed", "completed", "cancelled")
+	campaign := res["campaign"].(map[string]any)
+	if campaign["status"] != "failed" || !strings.Contains(campaign["error"].(string), "token budget exhausted") {
+		t.Fatalf("expected token budget failure: %s", res)
+	}
+	if intFrom(campaign["total_tokens"]) <= 0 {
+		t.Fatalf("campaign token usage was not recorded: %s", res)
+	}
+}
+
 func TestCampaignRetryResumesSameRun(t *testing.T) {
 	e := setupEnv(t)
 	e.auth(t)

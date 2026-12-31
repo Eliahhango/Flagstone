@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"github.com/Eliahhango/Flagstone/config"
 	"github.com/Eliahhango/Flagstone/db"
 	"github.com/Eliahhango/Flagstone/logbuf"
+	"github.com/Eliahhango/Flagstone/notify"
 	"github.com/Eliahhango/Flagstone/platform"
 	"github.com/Eliahhango/Flagstone/provider"
 	"github.com/Eliahhango/Flagstone/solver"
@@ -40,7 +42,13 @@ type Server struct {
 	campaignCancels map[int64]context.CancelFunc
 	campaignPauses  map[int64]bool
 	shuttingDown    bool
+
+	notifier        *notify.Notifier
+	approvalTimeout time.Duration
+	sweepCancel     context.CancelFunc
 }
+
+var approvalSweepInterval = 30 * time.Second
 
 func New(cfg config.Config, store *db.DB) (*Server, error) {
 	key, err := loadOrCreateJWTKey(cfg.JWTKeyPath)
@@ -102,6 +110,14 @@ func New(cfg config.Config, store *db.DB) (*Server, error) {
 	platformKey := platform.DeriveKey(key)
 	platformSvc := platform.NewService(store, platformKey)
 	svc.SetFlagVerifier(platformSvc)
+	notifier := notify.New(cfg.NotifyWebhookURL)
+	svc.SetNotifier(notifier)
+	approvalTimeout := 30 * time.Minute
+	if strings.TrimSpace(cfg.ApprovalTimeout) != "" {
+		if d, perr := time.ParseDuration(cfg.ApprovalTimeout); perr == nil && d >= 0 {
+			approvalTimeout = d
+		}
+	}
 	s := &Server{
 		cfg:             cfg,
 		store:           store,
@@ -113,6 +129,8 @@ func New(cfg config.Config, store *db.DB) (*Server, error) {
 		loginLimit:      newRateLimiter(10, 5*time.Minute),
 		campaignCancels: map[int64]context.CancelFunc{},
 		campaignPauses:  map[int64]bool{},
+		notifier:        notifier,
+		approvalTimeout: approvalTimeout,
 	}
 	if profile, err := store.ActiveLLMProfile(startupCtx); err == nil {
 		mgr.UseProfile(profile.Name, llmProviderConfig(profile))
@@ -130,6 +148,9 @@ func New(cfg config.Config, store *db.DB) (*Server, error) {
 	} else if n > 0 {
 		logbuf.Warnf("campaign", "marked %d interrupted platform campaign(s) as paused after restart", n)
 	}
+	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	svc.CleanupOrphanedServices(cleanupCtx)
+	cleanupCancel()
 	s.handler = s.routes()
 	if cfg.AutoResumeCampaigns && mgr.Configured() {
 		resumeCtx, rcancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -150,10 +171,68 @@ func New(cfg config.Config, store *db.DB) (*Server, error) {
 			}
 		}
 	}
+	if s.approvalTimeout > 0 {
+		sweepCtx, sweepCancel := context.WithCancel(context.Background())
+		s.sweepCancel = sweepCancel
+		go s.approvalSweepLoop(sweepCtx)
+	}
 	return s, nil
 }
 
 func (s *Server) Handler() http.Handler { return s.handler }
+
+// expiryCutoff is when a pending approval becomes stale.
+func (s *Server) expiryCutoff(now time.Time) time.Time {
+	if s.approvalTimeout <= 0 {
+		return now.Add(-100 * 365 * 24 * time.Hour)
+	}
+	return now.Add(-s.approvalTimeout)
+}
+
+// expireStaleApprovals rejects pending approvals requested before cutoff. It
+// leaves the run failed visibly so a campaign retry stays honest.
+func (s *Server) expireStaleApprovals(ctx context.Context, cutoff time.Time) int {
+	pending, err := s.store.ListRunApprovals(ctx, "pending", 500)
+	if err != nil {
+		logbuf.Warnf("approval", "list pending approvals for timeout failed: %v", err)
+		return 0
+	}
+	expired := 0
+	for _, a := range pending {
+		if !a.RequestedAt.Before(cutoff) {
+			continue
+		}
+		note := "approval timed out"
+		if s.approvalTimeout > 0 {
+			note = "approval timed out after " + s.approvalTimeout.String()
+		}
+		if _, derr := s.solver.DecideApproval(ctx, authSubject, a.ID, false, note); derr != nil {
+			continue
+		}
+		_, _ = s.store.AppendAudit(ctx, authSubject, "approval.timeout", nil, fmt.Sprintf("approval:%d", a.ID), map[string]any{
+			"approval_id": a.ID, "run_id": a.RunID, "action": a.Action, "note": note,
+		})
+		s.notifier.Notify(ctx, "approval.timed_out", map[string]any{
+			"approval_id": a.ID, "run_id": a.RunID, "challenge_id": a.ChallengeID, "action": a.Action, "note": note,
+		})
+		logbuf.Warnf("approval", "approval #%d timed out; run #%d marked failed", a.ID, a.RunID)
+		expired++
+	}
+	return expired
+}
+
+func (s *Server) approvalSweepLoop(ctx context.Context) {
+	ticker := time.NewTicker(approvalSweepInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			s.expireStaleApprovals(ctx, s.expiryCutoff(now))
+		}
+	}
+}
 
 func (s *Server) isShuttingDown() bool {
 	s.campaignMu.Lock()
@@ -171,7 +250,12 @@ func (s *Server) Shutdown(ctx context.Context) {
 	for _, cancel := range s.campaignCancels {
 		cancels = append(cancels, cancel)
 	}
+	sweepCancel := s.sweepCancel
+	s.sweepCancel = nil
 	s.campaignMu.Unlock()
+	if sweepCancel != nil {
+		sweepCancel()
+	}
 	// Pause solver runs first so campaign runners see paused runs. Then cancel
 	// campaign contexts; their runners persist the paused campaign state.
 	s.solver.Shutdown(ctx)

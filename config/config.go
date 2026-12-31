@@ -7,30 +7,35 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Config mirrors the Klen environment/config approach: a JSON file with
 // FLAGSTONE_* environment overrides. Secrets are never stored in this file.
 type Config struct {
-	ListenAddr          string `json:"listen_addr"`
-	DatabaseDSN         string `json:"database_dsn"`
-	BaseDir             string `json:"base_dir"`
-	WorkspaceRoot       string `json:"workspace_root"`
-	JWTKeyPath          string `json:"jwt_key_path"`
-	MaxSteps            int    `json:"max_steps"`
-	MaxBodyBytes        int64  `json:"max_body_bytes"`
-	LLMBaseURL          string `json:"llm_base_url"`
-	LLMModel            string `json:"llm_model"`
-	MaxCalls            int    `json:"max_calls_per_run"`
-	MaxTokens           int    `json:"max_tokens_per_run"`
-	MaxStepsLimit       int    `json:"max_steps_limit"`
-	CompletionTokens    int    `json:"completion_tokens"`
-	ResumeStepDelta     int    `json:"resume_step_delta"`
-	SkillsDir           string `json:"skills_dir"`
-	EgressProxy         string `json:"egress_proxy"`
-	SolveBatchLimit     int    `json:"solve_batch_limit"`
-	PromptBudget        int    `json:"prompt_budget"`
-	AutoResumeCampaigns bool   `json:"auto_resume_campaigns"`
+	ListenAddr                 string `json:"listen_addr"`
+	DatabaseDSN                string `json:"database_dsn"`
+	BaseDir                    string `json:"base_dir"`
+	WorkspaceRoot              string `json:"workspace_root"`
+	JWTKeyPath                 string `json:"jwt_key_path"`
+	MaxSteps                   int    `json:"max_steps"`
+	MaxBodyBytes               int64  `json:"max_body_bytes"`
+	LLMBaseURL                 string `json:"llm_base_url"`
+	LLMModel                   string `json:"llm_model"`
+	MaxCalls                   int    `json:"max_calls_per_run"`
+	MaxTokens                  int    `json:"max_tokens_per_run"`
+	MaxStepsLimit              int    `json:"max_steps_limit"`
+	CompletionTokens           int    `json:"completion_tokens"`
+	ResumeStepDelta            int    `json:"resume_step_delta"`
+	SkillsDir                  string `json:"skills_dir"`
+	EgressProxy                string `json:"egress_proxy"`
+	SolveBatchLimit            int    `json:"solve_batch_limit"`
+	PromptBudget               int    `json:"prompt_budget"`
+	AutoResumeCampaigns        bool   `json:"auto_resume_campaigns"`
+	ApprovalTimeout            string `json:"approval_timeout"`
+	NotifyWebhookURL           string `json:"notify_webhook_url"`
+	CampaignMaxTokens          int    `json:"campaign_max_tokens"`
+	CampaignMaxDurationMinutes int    `json:"campaign_max_duration_minutes"`
 }
 
 // Path returns the config file path: FLAGSTONE_CONFIG > base_dir/config.json.
@@ -127,6 +132,40 @@ func Load() (Config, error) {
 		default:
 			return Config{}, fmt.Errorf("FLAGSTONE_AUTO_RESUME_CAMPAIGNS must be true or false")
 		}
+	}
+	if v := strings.TrimSpace(os.Getenv("FLAGSTONE_APPROVAL_TIMEOUT")); v != "" {
+		cfg.ApprovalTimeout = v
+	}
+	if v := strings.TrimSpace(os.Getenv("FLAGSTONE_NOTIFY_WEBHOOK_URL")); v != "" {
+		cfg.NotifyWebhookURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("FLAGSTONE_CAMPAIGN_MAX_TOKENS")); v != "" {
+		if n, perr := strconv.Atoi(v); perr == nil && n > 0 {
+			cfg.CampaignMaxTokens = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("FLAGSTONE_CAMPAIGN_MAX_DURATION_MINUTES")); v != "" {
+		if n, perr := strconv.Atoi(v); perr == nil && n > 0 {
+			cfg.CampaignMaxDurationMinutes = n
+		}
+	}
+	if cfg.ApprovalTimeout == "" {
+		cfg.ApprovalTimeout = "30m"
+	}
+	if d, perr := time.ParseDuration(cfg.ApprovalTimeout); perr != nil || d < 0 {
+		return Config{}, fmt.Errorf("FLAGSTONE_APPROVAL_TIMEOUT must be a non-negative duration such as 30m or 0")
+	}
+	if cfg.CampaignMaxTokens < 0 {
+		return Config{}, fmt.Errorf("FLAGSTONE_CAMPAIGN_MAX_TOKENS must be positive")
+	}
+	if cfg.CampaignMaxTokens == 0 {
+		cfg.CampaignMaxTokens = 1000000
+	}
+	if cfg.CampaignMaxDurationMinutes < 0 {
+		return Config{}, fmt.Errorf("FLAGSTONE_CAMPAIGN_MAX_DURATION_MINUTES must be positive")
+	}
+	if cfg.CampaignMaxDurationMinutes == 0 {
+		cfg.CampaignMaxDurationMinutes = 240
 	}
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = "127.0.0.1:8791"

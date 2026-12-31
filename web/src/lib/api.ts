@@ -146,6 +146,9 @@ export interface PlatformCampaign {
   status: string;
   max_steps: number;
   max_attempts: number;
+  max_tokens: number;
+  max_duration_minutes: number;
+  total_tokens: number;
   total: number;
   solved: number;
   failed: number;
@@ -655,7 +658,7 @@ export const api = {
 
   listCampaigns: (platformId: number) =>
     request<{ campaigns: PlatformCampaign[] }>(`/platforms/${platformId}/campaigns`),
-  startCampaign: (platformId: number, input: { max_steps?: number; max_attempts?: number }) =>
+  startCampaign: (platformId: number, input: { max_steps?: number; max_attempts?: number; max_tokens?: number; max_duration_minutes?: number }) =>
     request<{ campaign: PlatformCampaign }>(`/platforms/${platformId}/campaigns`, {
       method: "POST",
       body: jsonBody(input),

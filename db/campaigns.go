@@ -16,6 +16,9 @@ type PlatformCampaign struct {
 	Status             string     `json:"status"`
 	MaxSteps           int        `json:"max_steps"`
 	MaxAttempts        int        `json:"max_attempts"`
+	MaxTokens          int        `json:"max_tokens"`
+	MaxDurationMinutes int        `json:"max_duration_minutes"`
+	TotalTokens        int        `json:"total_tokens"`
 	Total              int        `json:"total"`
 	Solved             int        `json:"solved"`
 	Failed             int        `json:"failed"`
@@ -32,11 +35,12 @@ type PlatformCampaign struct {
 	UpdatedAt          time.Time  `json:"updated_at"`
 }
 
-const campaignColumns = `id,platform_id,status,max_steps,max_attempts,total,solved,failed,skipped,current_remote_id,current_title,current_challenge_id,current_run_id,error,summary,started_at,finished_at,created_at,updated_at`
+const campaignColumns = `id,platform_id,status,max_steps,max_attempts,max_tokens,max_duration_minutes,total_tokens,total,solved,failed,skipped,current_remote_id,current_title,current_challenge_id,current_run_id,error,summary,started_at,finished_at,created_at,updated_at`
 
 func scanCampaign(row pgx.Row) (PlatformCampaign, error) {
 	var c PlatformCampaign
-	err := row.Scan(&c.ID, &c.PlatformID, &c.Status, &c.MaxSteps, &c.MaxAttempts, &c.Total, &c.Solved, &c.Failed,
+	err := row.Scan(&c.ID, &c.PlatformID, &c.Status, &c.MaxSteps, &c.MaxAttempts, &c.MaxTokens, &c.MaxDurationMinutes, &c.TotalTokens,
+		&c.Total, &c.Solved, &c.Failed,
 		&c.Skipped, &c.CurrentRemoteID, &c.CurrentTitle, &c.CurrentChallengeID, &c.CurrentRunID, &c.Error, &c.Summary,
 		&c.StartedAt, &c.FinishedAt, &c.CreatedAt, &c.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -46,8 +50,8 @@ func scanCampaign(row pgx.Row) (PlatformCampaign, error) {
 }
 
 func (d *DB) CreatePlatformCampaign(ctx context.Context, c PlatformCampaign) (PlatformCampaign, error) {
-	return scanCampaign(d.Pool.QueryRow(ctx, `INSERT INTO platform_campaigns(platform_id,status,max_steps,max_attempts)
-		VALUES($1,$2,$3,$4) RETURNING `+campaignColumns, c.PlatformID, c.Status, c.MaxSteps, c.MaxAttempts))
+	return scanCampaign(d.Pool.QueryRow(ctx, `INSERT INTO platform_campaigns(platform_id,status,max_steps,max_attempts,max_tokens,max_duration_minutes)
+		VALUES($1,$2,$3,$4,$5,$6) RETURNING `+campaignColumns, c.PlatformID, c.Status, c.MaxSteps, c.MaxAttempts, c.MaxTokens, c.MaxDurationMinutes))
 }
 
 func (d *DB) GetPlatformCampaign(ctx context.Context, id int64) (PlatformCampaign, error) {
@@ -84,10 +88,12 @@ func (d *DB) ActivePlatformCampaign(ctx context.Context, platformID int64) (Plat
 
 func (d *DB) UpdatePlatformCampaign(ctx context.Context, c PlatformCampaign) error {
 	ct, err := d.Pool.Exec(ctx, `UPDATE platform_campaigns SET
-		status=$2,max_steps=$3,max_attempts=$4,total=$5,solved=$6,failed=$7,skipped=$8,
-		current_remote_id=$9,current_title=$10,current_challenge_id=$11,current_run_id=$12,
-		error=$13,summary=$14,started_at=$15,finished_at=$16,updated_at=now() WHERE id=$1`,
-		c.ID, c.Status, c.MaxSteps, c.MaxAttempts, c.Total, c.Solved, c.Failed, c.Skipped,
+		status=$2,max_steps=$3,max_attempts=$4,max_tokens=$5,max_duration_minutes=$6,total_tokens=$7,
+		total=$8,solved=$9,failed=$10,skipped=$11,
+		current_remote_id=$12,current_title=$13,current_challenge_id=$14,current_run_id=$15,
+		error=$16,summary=$17,started_at=$18,finished_at=$19,updated_at=now() WHERE id=$1`,
+		c.ID, c.Status, c.MaxSteps, c.MaxAttempts, c.MaxTokens, c.MaxDurationMinutes, c.TotalTokens,
+		c.Total, c.Solved, c.Failed, c.Skipped,
 		c.CurrentRemoteID, c.CurrentTitle, c.CurrentChallengeID, c.CurrentRunID,
 		c.Error, c.Summary, c.StartedAt, c.FinishedAt)
 	if err != nil {

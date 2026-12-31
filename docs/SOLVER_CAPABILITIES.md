@@ -106,6 +106,28 @@ results.
 - `POST /api/findings/{id}/report` (UI: **Write detailed report**) runs the same writer for an existing or hand-written finding through the active model connection. It returns an error without changing the existing report if the writer fails or omits required sections.
 - The report is editable in the Findings page, shown in Markdown preview, exported in `.md` downloads, stored in the JSON evidence bundle, and audited as `finding.report.write` (automatic) or `finding.report.generate` (manual).
 
+## Unattended approvals, notifications, and campaign limits
+
+- `FLAGSTONE_APPROVAL_TIMEOUT` (default `30m`, `0` disables) controls how long
+  a pending network approval may wait. A background sweeper rejects older
+  pending approvals with note `approval timed out after <duration>`, marks the
+  run failed visibly, audits `approval.timeout`, and sends an
+  `approval.timed_out` notification. It never auto-approves.
+- `FLAGSTONE_NOTIFY_WEBHOOK_URL` enables best-effort JSON webhook events:
+  `approval.requested`, `approval.timed_out`, `campaign.resumed`,
+  `campaign.paused`, `campaign.completed`, `campaign.failed`, and
+  `campaign.cancelled`. A broken webhook only logs a warning.
+- Campaign starts accept `max_tokens` and `max_duration_minutes`; defaults come
+  from `FLAGSTONE_CAMPAIGN_MAX_TOKENS` (default `1000000`) and
+  `FLAGSTONE_CAMPAIGN_MAX_DURATION_MINUTES` (default `240`). `total_tokens`
+  accumulates run token use during the campaign, including resumed attempts,
+  and is kept across campaign pause/resume. When either limit is reached the
+  active run is cancelled and the campaign ends `failed` with a clear reason
+  and summary line.
+- On startup, Docker containers labelled `flagstone.run` and compose containers
+  from `flagstone-run-<id>` projects are removed before auto-resume begins, so
+  a hard crash does not leave old challenge services running.
+
 ## Model fallback and retry
 
 - Every inactive saved model connection is an ordered fallback for the active connection. A failed call tries the next configured connection; calls and tokens stay under the run's shared budget, and provider usage rows record the connection that actually answered. All failed attempts are returned as a visible error.

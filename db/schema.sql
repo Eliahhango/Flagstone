@@ -185,6 +185,9 @@ CREATE TABLE IF NOT EXISTS platform_campaigns (
     status text NOT NULL DEFAULT 'queued',
     max_steps int NOT NULL DEFAULT 12,
     max_attempts int NOT NULL DEFAULT 2,
+    max_tokens int NOT NULL DEFAULT 0,
+    max_duration_minutes int NOT NULL DEFAULT 0,
+    total_tokens int NOT NULL DEFAULT 0,
     total int NOT NULL DEFAULT 0,
     solved int NOT NULL DEFAULT 0,
     failed int NOT NULL DEFAULT 0,
@@ -201,6 +204,10 @@ CREATE TABLE IF NOT EXISTS platform_campaigns (
     updated_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_platform_campaigns_platform ON platform_campaigns(platform_id, id DESC);
+-- Campaign-level budget and wall-clock limits (idempotent for existing databases).
+ALTER TABLE platform_campaigns ADD COLUMN IF NOT EXISTS max_tokens int NOT NULL DEFAULT 0;
+ALTER TABLE platform_campaigns ADD COLUMN IF NOT EXISTS max_duration_minutes int NOT NULL DEFAULT 0;
+ALTER TABLE platform_campaigns ADD COLUMN IF NOT EXISTS total_tokens int NOT NULL DEFAULT 0;
 
 -- Auto-generated and hand-edited vulnerability/finding reports with PoC and
 -- reproduction details. One finding per solver run by default.
