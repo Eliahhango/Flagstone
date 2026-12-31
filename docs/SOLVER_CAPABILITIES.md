@@ -66,8 +66,12 @@ results.
   `FLAGSTONE_MAX_TOKENS - run.total_tokens`; when that is zero or less, the run
   is marked `exhausted` with reason `token_budget` and makes no model call. The
   call budget is sized to the remaining steps plus one report-writer call.
-- Startup recovery marks interrupted campaigns `paused`. A paused campaign can
-  be resumed through `POST /api/campaigns/{id}/resume` or the **Resume** button.
+- Startup recovery marks interrupted campaigns `paused`. An active campaign can
+  be paused through `POST /api/campaigns/{id}/pause` or the **Pause** button;
+  this pauses the active solver run through `PauseRun`, cancels pending
+  approvals, and keeps the campaign and run resumable. Audit events are
+  `platform.campaign.pause` and `solver.run.pause` (plus `solver.run.paused`).
+  A paused campaign can be resumed through `POST /api/campaigns/{id}/resume` or the **Resume** button.
   The campaign rescans unsolved challenges, resets its progress counters for
   the remaining work, and continues the latest paused solver run for each
   challenge before falling back to a new run. With
@@ -105,7 +109,7 @@ results.
 ## Model fallback and retry
 
 - Every inactive saved model connection is an ordered fallback for the active connection. A failed call tries the next configured connection; calls and tokens stay under the run's shared budget, and provider usage rows record the connection that actually answered. All failed attempts are returned as a visible error.
-- If all connections fail with a retryable error (HTTP 429, HTTP 5xx, empty completion, or a transport error), the client sleeps with bounded exponential backoff (`0.8 s`, then `1.6 s`) and retries the connection list while the run call budget allows. Auth errors and other HTTP 4xx errors are not retried. Each attempt consumes one call from the run budget and is recorded in provider usage.
+- If all connections fail with a retryable error (HTTP 429, HTTP 5xx, empty completion, or a transport error), the client sleeps with bounded exponential backoff (`0.8 s`, then `1.6 s`) and retries the connection list while the run call budget allows. If the failed HTTP response includes `Retry-After` (delay-seconds or an HTTP date), the client waits for that delay instead, capped at 30 seconds. Auth errors and other HTTP 4xx errors are not retried. Each attempt consumes one call from the run budget and is recorded in provider usage.
 
 ## Command safety policy
 

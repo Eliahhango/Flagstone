@@ -12,6 +12,7 @@ import (
 	"github.com/Eliahhango/Flagstone/logbuf"
 	"github.com/Eliahhango/Flagstone/platform"
 	"github.com/Eliahhango/Flagstone/provider"
+	"github.com/Eliahhango/Flagstone/solver"
 )
 
 var campaignPollInterval = 200 * time.Millisecond
@@ -133,6 +134,9 @@ func (s *Server) prepareCampaignResume(ctx context.Context, campaign db.Platform
 	if err := s.store.UpdatePlatformCampaign(ctx, campaign); err != nil {
 		return campaign, db.Platform{}, err
 	}
+	s.campaignMu.Lock()
+	delete(s.campaignPauses, campaign.ID)
+	s.campaignMu.Unlock()
 	s.auditPlatform(ctx, action, p, map[string]any{
 		"campaign_id": campaign.ID, "max_steps": campaign.MaxSteps, "max_attempts": campaign.MaxAttempts,
 	})
@@ -162,6 +166,56 @@ func (s *Server) handleResumeCampaign(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"campaign": campaign})
+}
+
+func (s *Server) handlePauseCampaign(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r)
+	if err != nil {
+		mapError(w, err)
+		return
+	}
+	campaign, err := s.store.GetPlatformCampaign(r.Context(), id)
+	if err != nil {
+		mapError(w, err)
+		return
+	}
+	switch campaign.Status {
+	case "paused":
+		writeJSON(w, http.StatusOK, map[string]any{"campaign": campaign})
+		return
+	case "completed", "failed", "cancelled":
+		writeErr(w, http.StatusConflict, fmt.Sprintf("campaign #%d is %s and cannot be paused", campaign.ID, campaign.Status))
+		return
+	}
+	s.campaignMu.Lock()
+	if s.campaignPauses == nil {
+		s.campaignPauses = map[int64]bool{}
+	}
+	s.campaignPauses[id] = true
+	cancel := s.campaignCancels[id]
+	s.campaignMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if campaign.CurrentRunID != nil {
+		if _, perr := s.solver.PauseRun(r.Context(), authSubject, *campaign.CurrentRunID); perr != nil &&
+			!errors.Is(perr, solver.ErrRunNotActive) && !errors.Is(perr, db.ErrNotFound) {
+			logbuf.Warnf("campaign", "campaign #%d pause run #%d failed: %v", id, *campaign.CurrentRunID, perr)
+		}
+	}
+	_, _ = s.store.AppendAudit(r.Context(), authSubject, "platform.campaign.pause", nil,
+		fmt.Sprintf("campaign:%d", id), map[string]any{"campaign_id": id, "platform_id": campaign.PlatformID})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cur, gerr := s.store.GetPlatformCampaign(r.Context(), id); gerr == nil {
+			campaign = cur
+			if cur.Status == "paused" || cur.Status == "cancelled" || cur.Status == "failed" || cur.Status == "completed" {
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"campaign": campaign})
 }
 
 func (s *Server) handleGetCampaign(w http.ResponseWriter, r *http.Request) {
@@ -234,6 +288,7 @@ func (s *Server) launchCampaign(campaignID int64, p db.Platform) {
 		defer func() {
 			s.campaignMu.Lock()
 			delete(s.campaignCancels, campaignID)
+			delete(s.campaignPauses, campaignID)
 			s.campaignMu.Unlock()
 			cancel()
 		}()
@@ -320,12 +375,12 @@ func (s *Server) runCampaign(ctx context.Context, campaignID int64, p db.Platfor
 	remote, err := s.platforms.FetchChallenges(ctx, p)
 	if err != nil {
 		if ctx.Err() != nil {
-			status := s.campaignInterruptedStatus()
-			header := s.campaignInterruptedHeader()
+			status := s.campaignInterruptedStatus(campaignID)
+			header := s.campaignInterruptedHeader(campaignID)
 			if status == "paused" {
 				header = "Campaign paused before the platform challenge list was loaded."
 			}
-			s.finishCampaign(campaignID, status, s.campaignInterruptedError(), header)
+			s.finishCampaign(campaignID, status, s.campaignInterruptedError(campaignID), header)
 			return
 		}
 		s.finishCampaign(campaignID, "failed", "load platform challenges failed: "+err.Error(), "")
@@ -352,7 +407,7 @@ func (s *Server) runCampaign(ctx context.Context, campaignID int64, p db.Platfor
 
 	for _, rem := range unsolved {
 		if ctx.Err() != nil {
-			s.finishCampaign(campaignID, s.campaignInterruptedStatus(), s.campaignInterruptedError(), s.campaignInterruptedHeader())
+			s.finishCampaign(campaignID, s.campaignInterruptedStatus(campaignID), s.campaignInterruptedError(campaignID), s.campaignInterruptedHeader(campaignID))
 			return
 		}
 		campaign.CurrentRemoteID = rem.RemoteID
@@ -366,10 +421,10 @@ func (s *Server) runCampaign(ctx context.Context, campaignID int64, p db.Platfor
 
 		res := s.runCampaignChallenge(ctx, &campaign, p, rem)
 		if ctx.Err() != nil {
-			if campaign.CurrentRunID != nil && !s.isShuttingDown() {
+			if campaign.CurrentRunID != nil && !s.isShuttingDown() && !s.campaignPauseRequested(campaignID) {
 				_, _ = s.solver.CancelRun(context.Background(), authSubject, *campaign.CurrentRunID)
 			}
-			s.finishCampaign(campaignID, s.campaignInterruptedStatus(), s.campaignInterruptedError(), s.campaignInterruptedHeader())
+			s.finishCampaign(campaignID, s.campaignInterruptedStatus(campaignID), s.campaignInterruptedError(campaignID), s.campaignInterruptedHeader(campaignID))
 			return
 		}
 		label := rem.RemoteID
@@ -504,7 +559,7 @@ func (s *Server) runCampaignChallenge(ctx context.Context, campaign *db.Platform
 		// approval is visible on the campaign instead of being skipped.
 		for {
 			if ctx.Err() != nil {
-				if !s.isShuttingDown() {
+				if !s.isShuttingDown() && !s.campaignPauseRequested(campaign.ID) {
 					_, _ = s.solver.CancelRun(context.Background(), authSubject, runID)
 				}
 				return campaignChallengeResult{kind: "failed", reason: "cancelled"}
@@ -548,7 +603,7 @@ func (s *Server) runCampaignChallenge(ctx context.Context, campaign *db.Platform
 			}
 			select {
 			case <-ctx.Done():
-				if !s.isShuttingDown() {
+				if !s.isShuttingDown() && !s.campaignPauseRequested(campaign.ID) {
 					_, _ = s.solver.CancelRun(context.Background(), authSubject, runID)
 				}
 				return campaignChallengeResult{kind: "failed", reason: "cancelled"}

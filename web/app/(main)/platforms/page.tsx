@@ -9,6 +9,7 @@ import {
   ArrowRight,
   Globe,
   LogIn,
+  Pause,
   Pencil,
   Play,
   Plus,
@@ -699,6 +700,15 @@ export default function PlatformsPage() {
     });
   }
 
+  async function pauseCampaign(p: Platform, c: PlatformCampaign) {
+    await runAction(`pause-campaign-${c.id}`, async () => {
+      const res = await api.pauseCampaign(c.id);
+      setCampaigns((prev) => prev.map((item) => (item.id === c.id ? { ...item, ...res.campaign } : item)));
+      setActionNote(`Campaign #${c.id} paused. Resume it later to continue the same challenge and run.`);
+      await loadCampaigns(p.id, true);
+    });
+  }
+
   async function cancelCampaign(p: Platform, c: PlatformCampaign) {
     await runAction(`cancel-campaign-${c.id}`, async () => {
       const res = await api.cancelCampaign(c.id);
@@ -1002,14 +1012,24 @@ export default function PlatformsPage() {
                                   ) : null}
                                 </div>
                                 {active ? (
-                                  <Button
-                                    size="xs"
-                                    variant="outline"
-                                    onClick={() => cancelCampaign(platform, c)}
-                                    disabled={busyAction !== ""}
-                                  >
-                                    <Square /> {busyAction === `cancel-campaign-${c.id}` ? "Cancelling…" : "Cancel"}
-                                  </Button>
+                                  <div className="flex items-center gap-1">
+                                    <Button
+                                      size="xs"
+                                      variant="outline"
+                                      onClick={() => pauseCampaign(platform, c)}
+                                      disabled={busyAction !== ""}
+                                    >
+                                      <Pause /> {busyAction === `pause-campaign-${c.id}` ? "Pausing…" : "Pause"}
+                                    </Button>
+                                    <Button
+                                      size="xs"
+                                      variant="outline"
+                                      onClick={() => cancelCampaign(platform, c)}
+                                      disabled={busyAction !== ""}
+                                    >
+                                      <Square /> {busyAction === `cancel-campaign-${c.id}` ? "Cancelling…" : "Cancel"}
+                                    </Button>
+                                  </div>
                                 ) : c.status === "paused" ? (
                                   <Button
                                     size="xs"

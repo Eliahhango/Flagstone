@@ -216,6 +216,76 @@ func TestServerShutdownPausesActiveRun(t *testing.T) {
 	}
 }
 
+// TestCampaignPauseKeepsRunResumable verifies an operator can pause an active
+// campaign without cancelling its solver run or pending approvals.
+func TestCampaignPauseKeepsRunResumable(t *testing.T) {
+	e := setupEnv(t)
+	e.auth(t)
+	campaignPollInterval = 25 * time.Millisecond
+
+	ctfd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/login" && r.Method == http.MethodGet:
+			_, _ = fmt.Fprint(w, `<html><input name="nonce" value="n-login"></html>`)
+		case r.URL.Path == "/login" && r.Method == http.MethodPost:
+			http.SetCookie(w, &http.Cookie{Name: "session", Value: "sess-ok", Path: "/"})
+			http.Redirect(w, r, "/challenges", http.StatusFound)
+		case r.URL.Path == "/challenges":
+			_, _ = fmt.Fprint(w, `<html><script>window.init={"csrfNonce":"n-api"}</script></html>`)
+		case r.URL.Path == "/api/v1/challenges":
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": []map[string]any{
+				{"id": 41, "name": "Pause target", "category": "web", "value": 100, "solved_by_me": false},
+			}})
+		case r.URL.Path == "/api/v1/challenges/41":
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{
+				"id": 41, "name": "Pause target", "category": "web", "value": 100, "description": "<p>Probe the service.</p>",
+			}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ctfd.Close()
+
+	status, body := e.do(t, http.MethodPost, "/api/platforms", e.token, map[string]any{
+		"name": "Pause CTFd", "kind": "ctfd", "base_url": ctfd.URL,
+		"username": "player", "password": "pw123", "auth_mode": "password",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create platform: %d %s", status, body)
+	}
+	platformID := intFrom(decodeMap(t, body)["platform"].(map[string]any)["id"])
+	_, fakeSrv := newFakeLLM(t, `{"thought":"Probe an external host.","action":"http_probe","url":"http://198.51.100.20:8080/flag"}`)
+	createFakeProfile(t, e, fakeSrv.URL)
+
+	status, body = e.do(t, http.MethodPost, fmt.Sprintf("/api/platforms/%d/campaigns", platformID), e.token, map[string]any{
+		"max_steps": 2, "max_attempts": 1,
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("start campaign: %d %s", status, body)
+	}
+	campaignID := intFrom(decodeMap(t, body)["campaign"].(map[string]any)["id"])
+	res := waitCampaign(t, e, campaignID, "waiting_approval", "failed", "completed", "cancelled")
+	if res["campaign"].(map[string]any)["status"] != "waiting_approval" {
+		t.Fatalf("expected campaign to wait for approval: %s", res)
+	}
+	status, body = e.do(t, http.MethodPost, fmt.Sprintf("/api/campaigns/%d/pause", campaignID), e.token, map[string]any{})
+	if status != http.StatusOK {
+		t.Fatalf("pause campaign: %d %s", status, body)
+	}
+	res = waitCampaign(t, e, campaignID, "paused", "cancelled", "failed")
+	campaign := res["campaign"].(map[string]any)
+	if campaign["status"] != "paused" || !strings.Contains(campaign["error"].(string), "paused by operator") {
+		t.Fatalf("unexpected paused campaign: %s", res)
+	}
+	run, ok := res["current_run"].(map[string]any)
+	if !ok || run["status"] != "paused" {
+		t.Fatalf("expected paused current run: %s", res)
+	}
+	if pending, err := e.store.ListRunApprovals(context.Background(), "pending", 20); err != nil || len(pending) != 0 {
+		t.Fatalf("pause must cancel pending approvals, pending=%v err=%v", pending, err)
+	}
+}
+
 func TestCampaignRetryResumesSameRun(t *testing.T) {
 	e := setupEnv(t)
 	e.auth(t)

@@ -73,6 +73,7 @@ type Service struct {
 	cancels      map[int64]context.CancelFunc
 	services     map[int64]*runningService
 	proxies      map[int64]*egressProxy
+	pausedRuns   map[int64]bool
 	shuttingDown bool
 }
 
@@ -101,6 +102,7 @@ func New(store *db.DB, manager *provider.Manager, workspaceRoot string, defaultM
 		cancels:          map[int64]context.CancelFunc{},
 		services:         map[int64]*runningService{},
 		proxies:          map[int64]*egressProxy{},
+		pausedRuns:       map[int64]bool{},
 		egressMode:       egressModeServiceOnly,
 	}
 }
@@ -651,8 +653,20 @@ func (s *Service) launch(runID int64) {
 	}()
 }
 
-// markRunInterrupted persists cancellation or shutdown pause for a run whose
-// loop context ended before it reached a terminal state.
+func (s *Service) pauseRequested(runID int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pausedRuns[runID]
+}
+
+func (s *Service) clearPauseRequest(runID int64) {
+	s.mu.Lock()
+	delete(s.pausedRuns, runID)
+	s.mu.Unlock()
+}
+
+// markRunInterrupted persists cancellation or pause for a run whose loop
+// context ended before it reached a terminal state.
 func (s *Service) markRunInterrupted(runID int64) {
 	current, gerr := s.store.GetSolverRun(context.Background(), runID)
 	if gerr != nil {
@@ -662,18 +676,30 @@ func (s *Service) markRunInterrupted(runID int64) {
 	case "cancelled", "solved", "needs_verification", "failed", "paused", "exhausted":
 		return
 	}
-	if s.isShuttingDown() {
+	operatorPause := s.pauseRequested(runID)
+	if operatorPause {
+		defer s.clearPauseRequest(runID)
+	}
+	if s.isShuttingDown() || operatorPause {
+		reason := "server_shutdown"
+		errText := "interrupted by server shutdown; resume to continue"
+		note := "run paused by server shutdown"
+		if operatorPause && !s.isShuttingDown() {
+			reason = "operator"
+			errText = "paused by operator; resume to continue"
+			note = "run paused by operator"
+		}
 		current.Status = "paused"
-		current.Error = "interrupted by server shutdown; resume to continue"
+		current.Error = errText
 		current.FinishedAt = nil
 		current.PendingAction = ""
 		current.ApprovalID = nil
 		_ = s.store.UpdateSolverRun(context.Background(), current)
-		_ = s.store.CancelPendingRunApprovals(context.Background(), current.ID, "run paused by server shutdown")
+		_ = s.store.CancelPendingRunApprovals(context.Background(), current.ID, note)
 		s.audit(context.Background(), "solver", "solver.run.paused", current.ChallengeID, current.ChallengeTitle, map[string]any{
-			"run_id": current.ID, "reason": "server_shutdown",
+			"run_id": current.ID, "reason": reason,
 		})
-		logbuf.Infof("solver", "run #%d paused for server shutdown", current.ID)
+		logbuf.Infof("solver", "run #%d paused (%s)", current.ID, reason)
 		return
 	}
 	now := time.Now()
@@ -690,7 +716,7 @@ func (s *Service) failRun(ctx context.Context, runID int64, msg string) {
 	if err != nil {
 		return
 	}
-	if run.Status == "cancelled" || run.Status == "solved" || run.Status == "needs_verification" || run.Status == "failed" {
+	if run.Status == "cancelled" || run.Status == "solved" || run.Status == "needs_verification" || run.Status == "failed" || run.Status == "paused" || run.Status == "exhausted" {
 		return
 	}
 	now := time.Now()
@@ -713,6 +739,7 @@ func (s *Service) CancelRun(ctx context.Context, actor string, runID int64) (db.
 	}
 	s.mu.Lock()
 	cancel := s.cancels[runID]
+	delete(s.pausedRuns, runID)
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -736,6 +763,53 @@ func (s *Service) CancelRun(ctx context.Context, actor string, runID int64) (db.
 	s.audit(ctx, actor, "solver.run.cancel", run.ChallengeID, run.ChallengeTitle, map[string]any{"run_id": run.ID})
 	logbuf.Warnf("solver", "run #%d cancelled by operator", run.ID)
 	return run, nil
+}
+
+// PauseRun stops an active or approval-waiting run and keeps it resumable.
+// The run keeps its transcript, notes, artifacts, steps, and token usage.
+func (s *Service) PauseRun(ctx context.Context, actor string, runID int64) (db.SolverRun, error) {
+	run, err := s.store.GetSolverRun(ctx, runID)
+	if err != nil {
+		return db.SolverRun{}, err
+	}
+	switch run.Status {
+	case "paused":
+		return run, nil
+	case "queued", "running", "awaiting_approval":
+	default:
+		return db.SolverRun{}, ErrRunNotActive
+	}
+	s.mu.Lock()
+	if s.pausedRuns == nil {
+		s.pausedRuns = map[int64]bool{}
+	}
+	s.pausedRuns[runID] = true
+	cancel := s.cancels[runID]
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	} else {
+		s.markRunInterrupted(runID)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		cur, gerr := s.store.GetSolverRun(ctx, runID)
+		if gerr != nil {
+			return db.SolverRun{}, gerr
+		}
+		if cur.Status == "paused" {
+			s.audit(ctx, actor, "solver.run.pause", cur.ChallengeID, cur.ChallengeTitle, map[string]any{"run_id": cur.ID})
+			return cur, nil
+		}
+		if time.Now().After(deadline) {
+			return cur, errors.New("run did not pause in time")
+		}
+		select {
+		case <-ctx.Done():
+			return db.SolverRun{}, ctx.Err()
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
 }
 
 // ResumeRun resumes a paused, failed, exhausted, or cancelled run with a fresh
@@ -794,6 +868,7 @@ func (s *Service) resumeRun(ctx context.Context, actor string, runID int64, delt
 	run.FinishedAt = nil
 	run.PendingAction = ""
 	run.ApprovalID = nil
+	s.clearPauseRequest(run.ID)
 	if err := s.store.UpdateSolverRun(ctx, run); err != nil {
 		return db.SolverRun{}, err
 	}
@@ -1092,6 +1167,9 @@ func (s *Service) runLoop(ctx context.Context, runID int64) {
 				Output: truncateText(planResult.Raw, 4000), Tokens: planResult.Tokens, Error: planResult.ParseErr.Error(),
 			})
 			if err := s.store.UpdateSolverRun(ctx, current); err != nil {
+				if ctx.Err() != nil {
+					s.markRunInterrupted(current.ID)
+				}
 				return
 			}
 			logbuf.Warnf("solver", "run #%d step %d unparseable reply after %d attempts: %v", current.ID, current.StepsUsed, planResult.Attempts, planResult.ParseErr)
@@ -1151,6 +1229,9 @@ func (s *Service) runLoop(ctx context.Context, runID int64) {
 			current.PendingAction = ""
 			current.FinishedAt = &now
 			if err := s.store.UpdateSolverRun(ctx, current); err != nil {
+				if ctx.Err() != nil {
+					s.markRunInterrupted(current.ID)
+				}
 				logbuf.Warnf("solver", "run #%d finalize failed: %v", current.ID, err)
 				return
 			}
@@ -1165,6 +1246,10 @@ func (s *Service) runLoop(ctx context.Context, runID int64) {
 			return
 		}
 		if err := s.store.UpdateSolverRun(ctx, current); err != nil {
+			if ctx.Err() != nil {
+				s.markRunInterrupted(current.ID)
+				return
+			}
 			s.failRun(ctx, current.ID, "persist solver state failed: "+err.Error())
 			return
 		}

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,8 +31,10 @@ var (
 const providerRetryRounds = 2
 
 type httpStatusError struct {
-	status int
-	msg    string
+	status        int
+	msg           string
+	retryAfter    time.Duration
+	retryAfterSet bool
 }
 
 func (e *httpStatusError) Error() string { return e.msg }
@@ -418,6 +421,13 @@ retryLoop:
 			break
 		}
 		backoff := providerRetryBackoff << round
+		var he *httpStatusError
+		if errors.As(lastErr, &he) && he.retryAfterSet {
+			backoff = he.retryAfter
+			if backoff > 30*time.Second {
+				backoff = 30 * time.Second
+			}
+		}
 		if backoff <= 0 {
 			backoff = time.Millisecond
 		}
@@ -509,18 +519,18 @@ func (c *Client) completeOnce(ctx context.Context, prompt string, maxTokens int)
 	}
 }
 
-func (c *Client) doJSON(ctx context.Context, method, target string, headers map[string]string, payload any, limit int64) ([]byte, int, error) {
+func (c *Client) doJSON(ctx context.Context, method, target string, headers map[string]string, payload any, limit int64) ([]byte, int, time.Duration, bool, error) {
 	var body io.Reader
 	if payload != nil {
 		raw, err := json.Marshal(payload)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, 0, false, err
 		}
 		body = bytes.NewReader(raw)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, target, body)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, false, err
 	}
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -532,17 +542,40 @@ func (c *Client) doJSON(ctx context.Context, method, target string, headers map[
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, 0, fmt.Errorf("provider request failed: %w", err)
+		return nil, 0, 0, false, fmt.Errorf("provider request failed: %w", err)
 	}
 	defer resp.Body.Close()
+	retryAfter, retryAfterSet := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 	if err != nil {
-		return nil, resp.StatusCode, fmt.Errorf("read provider response: %w", err)
+		return nil, resp.StatusCode, retryAfter, retryAfterSet, fmt.Errorf("read provider response: %w", err)
 	}
-	return raw, resp.StatusCode, nil
+	return raw, resp.StatusCode, retryAfter, retryAfterSet, nil
 }
 
-func httpError(status int, raw []byte) error {
+// parseRetryAfter reads the Retry-After header as seconds or an HTTP date.
+func parseRetryAfter(raw string, now time.Time) (time.Duration, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, false
+	}
+	if secs, err := strconv.Atoi(raw); err == nil {
+		if secs < 0 {
+			secs = 0
+		}
+		return time.Duration(secs) * time.Second, true
+	}
+	if when, err := http.ParseTime(raw); err == nil {
+		d := when.Sub(now)
+		if d < 0 {
+			d = 0
+		}
+		return d, true
+	}
+	return 0, false
+}
+
+func httpError(status int, raw []byte, retryAfter time.Duration, retryAfterSet bool) error {
 	msg := fmt.Sprintf("provider returned HTTP %d", status)
 	var generic struct {
 		Error   json.RawMessage `json:"error"`
@@ -562,7 +595,7 @@ func httpError(status int, raw []byte) error {
 			msg += ": " + generic.Message
 		}
 	}
-	return &httpStatusError{status: status, msg: msg}
+	return &httpStatusError{status: status, msg: msg, retryAfter: retryAfter, retryAfterSet: retryAfterSet}
 }
 
 func (c *Client) completeOpenAI(ctx context.Context, prompt string, maxTokens int) (string, string, int, error) {
@@ -576,12 +609,12 @@ func (c *Client) completeOpenAI(ctx context.Context, prompt string, maxTokens in
 	if c.cfg.APIKey != "" {
 		headers["Authorization"] = "Bearer " + c.cfg.APIKey
 	}
-	raw, status, err := c.doJSON(ctx, http.MethodPost, url, headers, body, 2<<20)
+	raw, status, retryAfter, retrySet, err := c.doJSON(ctx, http.MethodPost, url, headers, body, 2<<20)
 	if err != nil {
 		return "", "", 0, err
 	}
 	if status < 200 || status >= 300 {
-		return "", "", 0, httpError(status, raw)
+		return "", "", 0, httpError(status, raw, retryAfter, retrySet)
 	}
 	var parsed chatResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {
@@ -618,12 +651,12 @@ func (c *Client) completeAnthropic(ctx context.Context, prompt string, maxTokens
 	if c.cfg.APIKey != "" {
 		headers["x-api-key"] = c.cfg.APIKey
 	}
-	raw, status, err := c.doJSON(ctx, http.MethodPost, url, headers, body, 2<<20)
+	raw, status, retryAfter, retrySet, err := c.doJSON(ctx, http.MethodPost, url, headers, body, 2<<20)
 	if err != nil {
 		return "", "", 0, err
 	}
 	if status < 200 || status >= 300 {
-		return "", "", 0, httpError(status, raw)
+		return "", "", 0, httpError(status, raw, retryAfter, retrySet)
 	}
 	var parsed anthropicResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {
@@ -652,12 +685,12 @@ func (c *Client) completeResponses(ctx context.Context, prompt string, maxTokens
 	if c.cfg.APIKey != "" {
 		headers["Authorization"] = "Bearer " + c.cfg.APIKey
 	}
-	raw, status, err := c.doJSON(ctx, http.MethodPost, url, headers, body, 2<<20)
+	raw, status, retryAfter, retrySet, err := c.doJSON(ctx, http.MethodPost, url, headers, body, 2<<20)
 	if err != nil {
 		return "", "", 0, err
 	}
 	if status < 200 || status >= 300 {
-		return "", "", 0, httpError(status, raw)
+		return "", "", 0, httpError(status, raw, retryAfter, retrySet)
 	}
 	var parsed responsesResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {
@@ -702,12 +735,12 @@ func (c *Client) completeOllama(ctx context.Context, prompt string, maxTokens in
 	if c.cfg.APIKey != "" {
 		headers["Authorization"] = "Bearer " + c.cfg.APIKey
 	}
-	raw, status, err := c.doJSON(ctx, http.MethodPost, url, headers, body, 2<<20)
+	raw, status, retryAfter, retrySet, err := c.doJSON(ctx, http.MethodPost, url, headers, body, 2<<20)
 	if err != nil {
 		return "", "", 0, err
 	}
 	if status < 200 || status >= 300 {
-		return "", "", 0, httpError(status, raw)
+		return "", "", 0, httpError(status, raw, retryAfter, retrySet)
 	}
 	var parsed ollamaResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {
@@ -775,12 +808,12 @@ func ListModels(ctx context.Context, cfg Config) ([]string, error) {
 			headers["Authorization"] = "Bearer " + c.cfg.APIKey
 		}
 	}
-	raw, status, err := c.doJSON(ctx, http.MethodGet, target, headers, nil, 4<<20)
+	raw, status, retryAfter, retrySet, err := c.doJSON(ctx, http.MethodGet, target, headers, nil, 4<<20)
 	if err != nil {
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, httpError(status, raw)
+		return nil, httpError(status, raw, retryAfter, retrySet)
 	}
 	var parsed modelsResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {

@@ -114,6 +114,45 @@ func TestTransientHTTPErrorRetriesSingleConnection(t *testing.T) {
 	}
 }
 
+func TestRetryAfterHeaderIsHonored(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&hits, 1) == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"rate limited"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"m","choices":[{"message":{"content":"OK"}}],"usage":{"total_tokens":3}}`))
+	}))
+	defer srv.Close()
+	old := providerRetryBackoff
+	providerRetryBackoff = 5 * time.Second
+	defer func() { providerRetryBackoff = old }()
+	start := time.Now()
+	c := New(srv.URL, "m", "k", 3, 100, nil)
+	res, err := c.Complete(context.Background(), "hi", 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Content != "OK" || atomic.LoadInt32(&hits) != 2 {
+		t.Fatalf("unexpected result=%+v hits=%d", res, hits)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Retry-After: 0 should retry immediately, took %s", elapsed)
+	}
+}
+
+func TestParseRetryAfterHTTPDate(t *testing.T) {
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	when := now.Add(3 * time.Second).Format(http.TimeFormat)
+	d, ok := parseRetryAfter(when, now)
+	if !ok || d != 3*time.Second {
+		t.Fatalf("expected 3s from HTTP date, got %s ok=%v", d, ok)
+	}
+}
+
 func TestClientErrorDoesNotRetry(t *testing.T) {
 	var hits int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

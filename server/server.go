@@ -38,6 +38,7 @@ type Server struct {
 
 	campaignMu      sync.Mutex
 	campaignCancels map[int64]context.CancelFunc
+	campaignPauses  map[int64]bool
 	shuttingDown    bool
 }
 
@@ -111,6 +112,7 @@ func New(cfg config.Config, store *db.DB) (*Server, error) {
 		jwtKey:          key,
 		loginLimit:      newRateLimiter(10, 5*time.Minute),
 		campaignCancels: map[int64]context.CancelFunc{},
+		campaignPauses:  map[int64]bool{},
 	}
 	if profile, err := store.ActiveLLMProfile(startupCtx); err == nil {
 		mgr.UseProfile(profile.Name, llmProviderConfig(profile))
@@ -194,23 +196,35 @@ waitLoop:
 	}
 }
 
-func (s *Server) campaignInterruptedStatus() string {
-	if s.isShuttingDown() {
+func (s *Server) campaignPauseRequested(id int64) bool {
+	s.campaignMu.Lock()
+	defer s.campaignMu.Unlock()
+	return s.campaignPauses[id]
+}
+
+func (s *Server) campaignInterruptedStatus(id int64) string {
+	if s.isShuttingDown() || s.campaignPauseRequested(id) {
 		return "paused"
 	}
 	return "cancelled"
 }
 
-func (s *Server) campaignInterruptedError() string {
+func (s *Server) campaignInterruptedError(id int64) string {
 	if s.isShuttingDown() {
 		return "interrupted by server shutdown; resume the campaign to continue"
+	}
+	if s.campaignPauseRequested(id) {
+		return "paused by operator; resume the campaign to continue"
 	}
 	return "cancelled by operator"
 }
 
-func (s *Server) campaignInterruptedHeader() string {
+func (s *Server) campaignInterruptedHeader(id int64) string {
 	if s.isShuttingDown() {
 		return "Campaign paused by server shutdown."
+	}
+	if s.campaignPauseRequested(id) {
+		return "Campaign paused by the operator."
 	}
 	return "Campaign cancelled by the operator."
 }
@@ -286,6 +300,7 @@ func (s *Server) routes() http.Handler {
 	api.HandleFunc("POST /api/platforms/{id}/campaigns", s.handleStartCampaign)
 	api.HandleFunc("GET /api/campaigns/{id}", s.handleGetCampaign)
 	api.HandleFunc("POST /api/campaigns/{id}/resume", s.handleResumeCampaign)
+	api.HandleFunc("POST /api/campaigns/{id}/pause", s.handlePauseCampaign)
 	api.HandleFunc("POST /api/campaigns/{id}/cancel", s.handleCancelCampaign)
 
 	api.HandleFunc("GET /api/findings", s.handleListFindings)

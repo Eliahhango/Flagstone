@@ -664,6 +664,8 @@ export const api = {
     request<{ campaign: PlatformCampaign; current_run?: SolverRun }>(`/campaigns/${id}`),
   resumeCampaign: (id: number) =>
     request<{ campaign: PlatformCampaign }>(`/campaigns/${id}/resume`, { method: "POST", body: jsonBody({}) }),
+  pauseCampaign: (id: number) =>
+    request<{ campaign: PlatformCampaign }>(`/campaigns/${id}/pause`, { method: "POST", body: jsonBody({}) }),
   cancelCampaign: (id: number) =>
     request<{ campaign: PlatformCampaign }>(`/campaigns/${id}/cancel`, { method: "POST", body: jsonBody({}) }),
 
