@@ -38,6 +38,7 @@ type Server struct {
 
 	campaignMu      sync.Mutex
 	campaignCancels map[int64]context.CancelFunc
+	shuttingDown    bool
 }
 
 func New(cfg config.Config, store *db.DB) (*Server, error) {
@@ -151,6 +152,68 @@ func New(cfg config.Config, store *db.DB) (*Server, error) {
 }
 
 func (s *Server) Handler() http.Handler { return s.handler }
+
+func (s *Server) isShuttingDown() bool {
+	s.campaignMu.Lock()
+	defer s.campaignMu.Unlock()
+	return s.shuttingDown
+}
+
+// Shutdown pauses active solver runs and campaign runners so local challenge
+// services stop and campaigns can resume after restart. It waits for runners
+// until ctx expires.
+func (s *Server) Shutdown(ctx context.Context) {
+	s.campaignMu.Lock()
+	s.shuttingDown = true
+	cancels := make([]context.CancelFunc, 0, len(s.campaignCancels))
+	for _, cancel := range s.campaignCancels {
+		cancels = append(cancels, cancel)
+	}
+	s.campaignMu.Unlock()
+	// Pause solver runs first so campaign runners see paused runs. Then cancel
+	// campaign contexts; their runners persist the paused campaign state.
+	s.solver.Shutdown(ctx)
+	for _, cancel := range cancels {
+		cancel()
+	}
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+waitLoop:
+	for {
+		s.campaignMu.Lock()
+		active := len(s.campaignCancels)
+		s.campaignMu.Unlock()
+		if active == 0 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			break waitLoop
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *Server) campaignInterruptedStatus() string {
+	if s.isShuttingDown() {
+		return "paused"
+	}
+	return "cancelled"
+}
+
+func (s *Server) campaignInterruptedError() string {
+	if s.isShuttingDown() {
+		return "interrupted by server shutdown; resume the campaign to continue"
+	}
+	return "cancelled by operator"
+}
+
+func (s *Server) campaignInterruptedHeader() string {
+	if s.isShuttingDown() {
+		return "Campaign paused by server shutdown."
+	}
+	return "Campaign cancelled by the operator."
+}
 
 func (s *Server) routes() http.Handler {
 	api := http.NewServeMux()

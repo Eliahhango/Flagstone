@@ -17,6 +17,7 @@ import (
 
 type testEnv struct {
 	ts    *httptest.Server
+	srv   *Server
 	store *db.DB
 	cfg   config.Config
 	token string
@@ -65,7 +66,7 @@ func setupEnv(t *testing.T) *testEnv {
 		ts.Close()
 		store.Close()
 	})
-	return &testEnv{ts: ts, store: store, cfg: cfg, root: cfg.WorkspaceRoot}
+	return &testEnv{ts: ts, srv: srv, store: store, cfg: cfg, root: cfg.WorkspaceRoot}
 }
 
 func (e *testEnv) auth(t *testing.T) {

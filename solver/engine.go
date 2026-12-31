@@ -69,10 +69,11 @@ type Service struct {
 	egressMode   string
 	promptBudget int
 
-	mu       sync.Mutex
-	cancels  map[int64]context.CancelFunc
-	services map[int64]*runningService
-	proxies  map[int64]*egressProxy
+	mu           sync.Mutex
+	cancels      map[int64]context.CancelFunc
+	services     map[int64]*runningService
+	proxies      map[int64]*egressProxy
+	shuttingDown bool
 }
 
 // SetFlagVerifier installs the optional platform verifier used on submit.
@@ -101,6 +102,67 @@ func New(store *db.DB, manager *provider.Manager, workspaceRoot string, defaultM
 		services:         map[int64]*runningService{},
 		proxies:          map[int64]*egressProxy{},
 		egressMode:       egressModeServiceOnly,
+	}
+}
+
+func (s *Service) isShuttingDown() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.shuttingDown
+}
+
+// Shutdown cancels every active run, waits for the run loops to persist their
+// paused state and clean up, then stops any leftover local challenge services
+// and egress proxies. Runs become resumable instead of being cancelled.
+func (s *Service) Shutdown(ctx context.Context) {
+	s.mu.Lock()
+	s.shuttingDown = true
+	cancels := make([]context.CancelFunc, 0, len(s.cancels))
+	for _, cancel := range s.cancels {
+		cancels = append(cancels, cancel)
+	}
+	s.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+waitLoop:
+	for {
+		s.mu.Lock()
+		active := len(s.cancels)
+		s.mu.Unlock()
+		if active == 0 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			break waitLoop
+		case <-ticker.C:
+		}
+	}
+	saveCtx, saveCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if n, err := s.store.PauseActiveSolverRuns(saveCtx); err != nil {
+		logbuf.Warnf("solver", "pause remaining runs on shutdown failed: %v", err)
+	} else if n > 0 {
+		logbuf.Infof("solver", "paused %d remaining run(s) for server shutdown", n)
+	}
+	saveCancel()
+	s.mu.Lock()
+	serviceIDs := make([]int64, 0, len(s.services))
+	for id := range s.services {
+		serviceIDs = append(serviceIDs, id)
+	}
+	proxyIDs := make([]int64, 0, len(s.proxies))
+	for id := range s.proxies {
+		proxyIDs = append(proxyIDs, id)
+	}
+	s.mu.Unlock()
+	for _, id := range serviceIDs {
+		s.stopChallengeService(id)
+	}
+	for _, id := range proxyIDs {
+		s.StopRunEgressProxy(id)
 	}
 }
 
@@ -589,6 +651,40 @@ func (s *Service) launch(runID int64) {
 	}()
 }
 
+// markRunInterrupted persists cancellation or shutdown pause for a run whose
+// loop context ended before it reached a terminal state.
+func (s *Service) markRunInterrupted(runID int64) {
+	current, gerr := s.store.GetSolverRun(context.Background(), runID)
+	if gerr != nil {
+		return
+	}
+	switch current.Status {
+	case "cancelled", "solved", "needs_verification", "failed", "paused", "exhausted":
+		return
+	}
+	if s.isShuttingDown() {
+		current.Status = "paused"
+		current.Error = "interrupted by server shutdown; resume to continue"
+		current.FinishedAt = nil
+		current.PendingAction = ""
+		current.ApprovalID = nil
+		_ = s.store.UpdateSolverRun(context.Background(), current)
+		_ = s.store.CancelPendingRunApprovals(context.Background(), current.ID, "run paused by server shutdown")
+		s.audit(context.Background(), "solver", "solver.run.paused", current.ChallengeID, current.ChallengeTitle, map[string]any{
+			"run_id": current.ID, "reason": "server_shutdown",
+		})
+		logbuf.Infof("solver", "run #%d paused for server shutdown", current.ID)
+		return
+	}
+	now := time.Now()
+	current.Status = "cancelled"
+	current.Error = "cancelled"
+	current.FinishedAt = &now
+	current.PendingAction = ""
+	current.ApprovalID = nil
+	_ = s.store.UpdateSolverRun(context.Background(), current)
+}
+
 func (s *Service) failRun(ctx context.Context, runID int64, msg string) {
 	run, err := s.store.GetSolverRun(ctx, runID)
 	if err != nil {
@@ -844,12 +940,16 @@ func noteSuffix(note string) string {
 }
 
 func (s *Service) runLoop(ctx context.Context, runID int64) {
-	run, err := s.store.GetSolverRun(ctx, runID)
+	run, err := s.store.GetSolverRun(context.Background(), runID)
 	if err != nil {
 		logbuf.Warnf("solver", "load run #%d failed: %v", runID, err)
 		return
 	}
 	if run.Status != "queued" && run.Status != "running" {
+		return
+	}
+	if ctx.Err() != nil {
+		s.markRunInterrupted(runID)
 		return
 	}
 	if run.TotalTokens >= s.maxTokens {
@@ -929,14 +1029,7 @@ func (s *Service) runLoop(ctx context.Context, runID int64) {
 
 	for {
 		if ctx.Err() != nil {
-			current, gerr := s.store.GetSolverRun(context.Background(), run.ID)
-			if gerr == nil && current.Status != "cancelled" && current.Status != "solved" && current.Status != "needs_verification" && current.Status != "failed" {
-				now := time.Now()
-				current.Status = "cancelled"
-				current.Error = "cancelled"
-				current.FinishedAt = &now
-				_ = s.store.UpdateSolverRun(context.Background(), current)
-			}
+			s.markRunInterrupted(run.ID)
 			return
 		}
 		current, gerr := s.store.GetSolverRun(ctx, run.ID)
@@ -983,6 +1076,7 @@ func (s *Service) runLoop(ctx context.Context, runID int64) {
 			if planResult.Tokens > 0 {
 				_ = s.store.UpdateSolverRun(context.Background(), current)
 			}
+			s.markRunInterrupted(run.ID)
 			return
 		}
 		if planErr != nil && !errors.Is(planErr, errPlanUnparseable) {

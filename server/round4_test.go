@@ -164,6 +164,58 @@ func TestResumeKeepsCumulativeTokenBudget(t *testing.T) {
 	}
 }
 
+// TestServerShutdownPausesActiveRun verifies a clean shutdown pauses an active
+// solver run so it remains resumable instead of looking cancelled.
+func TestServerShutdownPausesActiveRun(t *testing.T) {
+	e := setupEnv(t)
+	e.auth(t)
+
+	status, body := e.do(t, http.MethodPost, "/api/challenges", e.token, map[string]any{
+		"title": "Shutdown target", "category": "misc", "description": "Wait for the model.",
+		"expected_flag": "flag{shutdown_ok}",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create challenge: %d %s", status, body)
+	}
+	challengeID := intFrom(decodeMap(t, body)["challenge"].(map[string]any)["id"])
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	blocking := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer blocking.Close()
+	defer close(release)
+	createFakeProfile(t, e, blocking.URL)
+
+	status, body = e.do(t, http.MethodPost, fmt.Sprintf("/api/challenges/%d/runs", challengeID), e.token, map[string]any{"max_steps": 3})
+	if status != http.StatusAccepted {
+		t.Fatalf("start run: %d %s", status, body)
+	}
+	runID := intFrom(decodeMap(t, body)["run"].(map[string]any)["id"])
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("model call did not start")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	e.srv.Shutdown(ctx)
+	res := waitRun(t, e, runID, "paused", "cancelled", "failed")
+	run := res["run"].(map[string]any)
+	if run["status"] != "paused" || !strings.Contains(run["error"].(string), "server shutdown") {
+		t.Fatalf("expected paused run after shutdown: %s", res)
+	}
+}
+
 func TestCampaignRetryResumesSameRun(t *testing.T) {
 	e := setupEnv(t)
 	e.auth(t)

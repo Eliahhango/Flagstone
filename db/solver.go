@@ -242,6 +242,27 @@ func (d *DB) ListRunApprovals(ctx context.Context, status string, limit int) ([]
 	return out, rows.Err()
 }
 
+// PauseActiveSolverRuns marks any remaining queued/running/awaiting_approval
+// runs paused during a clean server shutdown and cancels their approvals.
+func (d *DB) PauseActiveSolverRuns(ctx context.Context) (int64, error) {
+	tag, err := d.Pool.Exec(ctx, `UPDATE solver_runs SET status='paused',
+		error='interrupted by server shutdown; resume to continue', pending_action='', approval_id=NULL, finished_at=NULL, updated_at=now()
+		WHERE status IN ('queued','running','awaiting_approval')`)
+	if err != nil {
+		return 0, err
+	}
+	_, _ = d.Pool.Exec(ctx, `UPDATE approvals SET status='cancelled', note='run paused by server shutdown', decided_at=now()
+		WHERE status='pending' AND run_id IN (SELECT id FROM solver_runs WHERE status='paused')`)
+	return tag.RowsAffected(), nil
+}
+
+// CancelPendingRunApprovals cancels every pending approval for one run.
+func (d *DB) CancelPendingRunApprovals(ctx context.Context, runID int64, note string) error {
+	_, err := d.Pool.Exec(ctx, `UPDATE approvals SET status='cancelled', note=$2, decided_at=now()
+		WHERE status='pending' AND run_id=$1`, runID, note)
+	return err
+}
+
 func (d *DB) DecideRunApproval(ctx context.Context, id int64, status, note string) (RunApproval, error) {
 	if status != "approved" && status != "rejected" {
 		return RunApproval{}, fmt.Errorf("invalid approval decision")

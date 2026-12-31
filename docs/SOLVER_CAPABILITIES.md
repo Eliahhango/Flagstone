@@ -51,6 +51,11 @@ results.
 
 - Startup recovery marks interrupted `queued`/`running`/`awaiting_approval`
   runs as `paused` and cancels their pending approvals.
+- A clean server shutdown (SIGINT/SIGTERM) cancels active run loops, waits for
+  them to stop, pauses any remaining active/queued/approval-waiting runs, stops
+  leftover local challenge services and egress proxies, and pauses active
+  campaigns instead of cancelling them. Paused runs and campaigns stay
+  resumable on the next start.
 - `POST /api/runs/{id}/resume` (Bearer auth, audited as
   `solver.run.resume`) accepts `paused`, `failed`, `exhausted`, and
   `cancelled` runs. It refuses with conflict if another active/paused run exists

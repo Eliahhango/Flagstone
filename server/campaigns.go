@@ -256,6 +256,7 @@ func (s *Server) saveCampaign(c db.PlatformCampaign) {
 }
 
 // finishCampaign marks a campaign terminal and writes the final error/summary.
+// Paused campaigns stay resumable and keep their current run link.
 func (s *Server) finishCampaign(id int64, status, errText, header string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -267,8 +268,12 @@ func (s *Server) finishCampaign(id int64, status, errText, header string) {
 	now := time.Now()
 	c.Status = status
 	c.Error = truncateRunes(errText, 2000)
-	c.CurrentRunID = nil
-	c.FinishedAt = &now
+	if status == "paused" {
+		c.FinishedAt = nil
+	} else {
+		c.CurrentRunID = nil
+		c.FinishedAt = &now
+	}
 	if header != "" {
 		if c.Summary != "" {
 			c.Summary = header + "\n" + c.Summary
@@ -315,7 +320,12 @@ func (s *Server) runCampaign(ctx context.Context, campaignID int64, p db.Platfor
 	remote, err := s.platforms.FetchChallenges(ctx, p)
 	if err != nil {
 		if ctx.Err() != nil {
-			s.finishCampaign(campaignID, "cancelled", "cancelled by operator", "Campaign cancelled before the platform challenge list was loaded.")
+			status := s.campaignInterruptedStatus()
+			header := s.campaignInterruptedHeader()
+			if status == "paused" {
+				header = "Campaign paused before the platform challenge list was loaded."
+			}
+			s.finishCampaign(campaignID, status, s.campaignInterruptedError(), header)
 			return
 		}
 		s.finishCampaign(campaignID, "failed", "load platform challenges failed: "+err.Error(), "")
@@ -342,7 +352,7 @@ func (s *Server) runCampaign(ctx context.Context, campaignID int64, p db.Platfor
 
 	for _, rem := range unsolved {
 		if ctx.Err() != nil {
-			s.finishCampaign(campaignID, "cancelled", "cancelled by operator", "Campaign cancelled by the operator.")
+			s.finishCampaign(campaignID, s.campaignInterruptedStatus(), s.campaignInterruptedError(), s.campaignInterruptedHeader())
 			return
 		}
 		campaign.CurrentRemoteID = rem.RemoteID
@@ -356,10 +366,10 @@ func (s *Server) runCampaign(ctx context.Context, campaignID int64, p db.Platfor
 
 		res := s.runCampaignChallenge(ctx, &campaign, p, rem)
 		if ctx.Err() != nil {
-			if campaign.CurrentRunID != nil {
+			if campaign.CurrentRunID != nil && !s.isShuttingDown() {
 				_, _ = s.solver.CancelRun(context.Background(), authSubject, *campaign.CurrentRunID)
 			}
-			s.finishCampaign(campaignID, "cancelled", "cancelled by operator", "Campaign cancelled by the operator.")
+			s.finishCampaign(campaignID, s.campaignInterruptedStatus(), s.campaignInterruptedError(), s.campaignInterruptedHeader())
 			return
 		}
 		label := rem.RemoteID
@@ -494,7 +504,9 @@ func (s *Server) runCampaignChallenge(ctx context.Context, campaign *db.Platform
 		// approval is visible on the campaign instead of being skipped.
 		for {
 			if ctx.Err() != nil {
-				_, _ = s.solver.CancelRun(context.Background(), authSubject, runID)
+				if !s.isShuttingDown() {
+					_, _ = s.solver.CancelRun(context.Background(), authSubject, runID)
+				}
 				return campaignChallengeResult{kind: "failed", reason: "cancelled"}
 			}
 			cur, gerr := s.store.GetSolverRun(ctx, runID)
@@ -536,7 +548,9 @@ func (s *Server) runCampaignChallenge(ctx context.Context, campaign *db.Platform
 			}
 			select {
 			case <-ctx.Done():
-				_, _ = s.solver.CancelRun(context.Background(), authSubject, runID)
+				if !s.isShuttingDown() {
+					_, _ = s.solver.CancelRun(context.Background(), authSubject, runID)
+				}
 				return campaignChallengeResult{kind: "failed", reason: "cancelled"}
 			case <-time.After(campaignPollInterval):
 			}
