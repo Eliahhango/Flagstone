@@ -99,11 +99,34 @@ func (d *DB) UpdatePlatformCampaign(ctx context.Context, c PlatformCampaign) err
 	return nil
 }
 
+// ListPausedPlatformCampaigns returns campaigns paused by a restart, oldest
+// first, so the server can resume them when automatic resume is enabled.
+func (d *DB) ListPausedPlatformCampaigns(ctx context.Context, limit int) ([]PlatformCampaign, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	rows, err := d.Pool.Query(ctx, `SELECT `+campaignColumns+` FROM platform_campaigns
+		WHERE status='paused' ORDER BY id ASC LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []PlatformCampaign{}
+	for rows.Next() {
+		c, err := scanCampaign(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
 // RecoverInterruptedPlatformCampaigns marks campaigns interrupted by a server
 // restart as paused instead of letting them look active forever.
 func (d *DB) RecoverInterruptedPlatformCampaigns(ctx context.Context) (int64, error) {
 	tag, err := d.Pool.Exec(ctx, `UPDATE platform_campaigns SET status='paused',
-		error='interrupted by server restart; start a new campaign', updated_at=now()
+		error='interrupted by server restart; resume the campaign to continue', updated_at=now()
 		WHERE status IN ('queued','running','waiting_approval')`)
 	if err != nil {
 		return 0, err

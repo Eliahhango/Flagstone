@@ -273,6 +273,7 @@ func TestHTTPProbeRequiresHumanApproval(t *testing.T) {
 	_, fakeSrv := newFakeLLM(t,
 		fmt.Sprintf(`{"thought":"Probe the local service.","action":"http_probe","url":%q}`, target.URL),
 		`{"thought":"Submit the observed flag.","action":"submit","flag":"flag{probe_ok}","writeup":"Observed the flag in the approved HTTP response."}`,
+		klenStyleReport("APPROVAL PROBE REPORT"),
 		fmt.Sprintf(`{"thought":"Probe again to test rejection.","action":"http_probe","url":%q}`, target.URL),
 	)
 	createFakeProfile(t, e, fakeSrv.URL)

@@ -435,7 +435,7 @@ func TestRequestValidPlanTransportRetry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected transport retry success, got %v", err)
 	}
-	if atomic.LoadInt32(&calls) != 2 || res.Plan.Action != "list_files" || res.Attempts != 2 || res.Tokens != 9 {
+	if atomic.LoadInt32(&calls) != 2 || res.Plan.Action != "list_files" || res.Attempts != 1 || res.Tokens != 9 {
 		t.Fatalf("transport retry result: calls=%d res=%+v", calls, res)
 	}
 

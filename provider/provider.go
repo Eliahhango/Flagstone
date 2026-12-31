@@ -22,6 +22,20 @@ var (
 	ErrEmptyCompletion = errors.New("provider returned an empty completion")
 )
 
+var (
+	// providerRetryBackoff is the first retry delay; each round doubles it.
+	providerRetryBackoff = 800 * time.Millisecond
+)
+
+const providerRetryRounds = 2
+
+type httpStatusError struct {
+	status int
+	msg    string
+}
+
+func (e *httpStatusError) Error() string { return e.msg }
+
 const (
 	FormatOpenAI          = "openai"
 	FormatAnthropic       = "anthropic"
@@ -134,6 +148,7 @@ func (c Config) Normalized() Config {
 // pretending an LLM ran.
 type Client struct {
 	cfg       Config
+	fallbacks []Config
 	maxCalls  int
 	maxTokens int
 	recorder  UsageRecorder
@@ -158,6 +173,7 @@ type Status struct {
 	KeyOptional bool   `json:"key_optional"`
 	Source      string `json:"source"`
 	ProfileName string `json:"profile_name"`
+	Fallbacks   int    `json:"fallbacks"`
 }
 
 type Result struct {
@@ -194,7 +210,30 @@ func NewFromConfig(cfg Config, maxCalls, maxTokens int, recorder UsageRecorder) 
 // fresh call/token budget. Used so one coding run cannot drain the shared
 // process budget for other operators.
 func (c *Client) Clone(maxCalls, maxTokens int) *Client {
-	return NewFromConfig(c.Config(), maxCalls, maxTokens, c.recorder)
+	clone := NewFromConfig(c.Config(), maxCalls, maxTokens, c.recorder)
+	clone.SetFallbacks(c.fallbacks)
+	return clone
+}
+
+// SetFallbacks installs ordered fallback connections tried when the primary
+// connection fails. The same run call/token budget covers fallback attempts.
+func (c *Client) SetFallbacks(cfgs []Config) {
+	clean := make([]Config, 0, len(cfgs))
+	seen := map[string]bool{c.cfg.BaseURL + "|" + c.cfg.Model + "|" + c.cfg.Format: true}
+	for _, cfg := range cfgs {
+		cfg = cfg.Normalized()
+		key := cfg.BaseURL + "|" + cfg.Model + "|" + cfg.Format
+		if !configConfigured(cfg) || seen[key] {
+			continue
+		}
+		seen[key] = true
+		clean = append(clean, cfg)
+	}
+	c.fallbacks = clean
+}
+
+func configConfigured(cfg Config) bool {
+	return cfg.BaseURL != "" && cfg.Model != "" && (cfg.APIKey != "" || KeyOptional(cfg.Format, cfg.BaseURL))
 }
 
 // Config returns a copy of the connection settings including the API key.
@@ -220,6 +259,7 @@ func (c *Client) Status() Status {
 		TokensUsed:  c.tokens,
 		HasAPIKey:   c.cfg.APIKey != "",
 		KeyOptional: KeyOptional(c.cfg.Format, c.cfg.BaseURL),
+		Fallbacks:   len(c.fallbacks),
 	}
 	if c.Configured() {
 		s.BaseURL = c.cfg.BaseURL
@@ -309,6 +349,8 @@ func endpoint(base, suffix, fullSuffix string) string {
 
 // Complete performs one bounded provider call. Every attempt counts against
 // the call budget and records a provider_usage row when a recorder is attached.
+// If the active connection fails, Flagstone tries each configured fallback in
+// order without exceeding the run's shared call/token budget.
 func (c *Client) Complete(ctx context.Context, prompt string, maxTokens int) (Result, error) {
 	if !c.Configured() {
 		return Result{}, ErrNotConfigured
@@ -319,21 +361,110 @@ func (c *Client) Complete(ctx context.Context, prompt string, maxTokens int) (Re
 	if c.cfg.MaxOutputTokens > 0 && maxTokens > c.cfg.MaxOutputTokens {
 		maxTokens = c.cfg.MaxOutputTokens
 	}
-	c.mu.Lock()
-	if c.calls >= c.maxCalls || c.tokens >= c.maxTokens {
+	candidates := append([]Config{c.cfg}, c.fallbacks...)
+	var lastErr error
+	attempts := 0
+retryLoop:
+	for round := 0; round <= providerRetryRounds; round++ {
+		for i, cfg := range candidates {
+			if i > 0 && !fallbackEligible(ctx, lastErr) {
+				break
+			}
+			if i > 0 && !configConfigured(cfg) {
+				continue
+			}
+			c.mu.Lock()
+			if c.calls >= c.maxCalls || c.tokens >= c.maxTokens {
+				c.mu.Unlock()
+				if lastErr != nil {
+					return Result{}, lastErr
+				}
+				return Result{}, ErrBudgetExceeded
+			}
+			c.calls++
+			c.mu.Unlock()
+			attempts++
+			// Each candidate uses its own format and headers. The outer client
+			// keeps the real run budget and aggregates tokens across fallbacks.
+			res, err := c.completeAttempt(ctx, cfg, prompt, maxTokens)
+			if err != nil {
+				lastErr = err
+				if ctx.Err() != nil {
+					break
+				}
+				continue
+			}
+			if res.TotalTokens < 0 {
+				res.TotalTokens = 0
+			}
+			c.mu.Lock()
+			c.tokens += res.TotalTokens
+			callsUsed, tokensUsed := c.calls, c.tokens
+			c.mu.Unlock()
+			if res.Model == "" {
+				res.Model = cfg.Model
+			}
+			res.CallsUsed = callsUsed
+			res.TokensUsed = tokensUsed
+			return res, nil
+		}
+		if ctx.Err() != nil || round == providerRetryRounds || !retryableProviderError(lastErr) {
+			break
+		}
+		c.mu.Lock()
+		canRetry := c.calls < c.maxCalls && c.tokens < c.maxTokens
 		c.mu.Unlock()
-		return Result{}, ErrBudgetExceeded
-	}
-	c.calls++
-	c.mu.Unlock()
-
-	record := func(tokens int, ok bool, errMsg string) {
-		if c.recorder != nil {
-			_ = c.recorder.RecordProviderUsage(ctx, c.cfg.Format, c.cfg.Model, tokens, ok, errMsg)
+		if !canRetry {
+			break
+		}
+		backoff := providerRetryBackoff << round
+		if backoff <= 0 {
+			backoff = time.Millisecond
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			break retryLoop
+		case <-timer.C:
 		}
 	}
+	if lastErr != nil {
+		if attempts > 1 {
+			return Result{}, fmt.Errorf("all %d model call attempt(s) failed; last error: %w", attempts, lastErr)
+		}
+		return Result{}, lastErr
+	}
+	return Result{}, ErrBudgetExceeded
+}
 
-	content, model, tokens, err := c.completeOnce(ctx, prompt, maxTokens)
+// retryableProviderError reports whether another call after a short backoff
+// can succeed: rate limits, server errors, empty replies, and transport errors
+// are retried within the call budget. Auth and other client errors are not.
+func retryableProviderError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrEmptyCompletion) {
+		return true
+	}
+	var he *httpStatusError
+	if errors.As(err, &he) {
+		return he.status == http.StatusTooManyRequests || he.status >= 500
+	}
+	var ue *url.Error
+	return errors.As(err, &ue)
+}
+
+func (c *Client) completeAttempt(ctx context.Context, cfg Config, prompt string, maxTokens int) (Result, error) {
+	sub := NewFromConfig(cfg, 1, 1<<30, c.recorder)
+	sub.http = c.http
+	record := func(tokens int, ok bool, errMsg string) {
+		if c.recorder != nil {
+			_ = c.recorder.RecordProviderUsage(ctx, cfg.Format, cfg.Model, tokens, ok, errMsg)
+		}
+	}
+	content, model, tokens, err := sub.completeOnce(ctx, prompt, maxTokens)
 	if err != nil {
 		record(0, false, err.Error())
 		return Result{}, err
@@ -345,21 +476,24 @@ func (c *Client) Complete(ctx context.Context, prompt string, maxTokens int) (Re
 	if tokens < 0 {
 		tokens = 0
 	}
-	c.mu.Lock()
-	c.tokens += tokens
-	callsUsed, tokensUsed := c.calls, c.tokens
-	c.mu.Unlock()
 	record(tokens, true, "")
 	if model == "" {
-		model = c.cfg.Model
+		model = cfg.Model
 	}
-	return Result{
-		Content:     content,
-		TotalTokens: tokens,
-		Model:       model,
-		CallsUsed:   callsUsed,
-		TokensUsed:  tokensUsed,
-	}, nil
+	return Result{Content: content, TotalTokens: tokens, Model: model}, nil
+}
+
+func fallbackEligible(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, ErrNotConfigured) {
+		return false
+	}
+	return true
 }
 
 func (c *Client) completeOnce(ctx context.Context, prompt string, maxTokens int) (string, string, int, error) {
@@ -428,7 +562,7 @@ func httpError(status int, raw []byte) error {
 			msg += ": " + generic.Message
 		}
 	}
-	return errors.New(msg)
+	return &httpStatusError{status: status, msg: msg}
 }
 
 func (c *Client) completeOpenAI(ctx context.Context, prompt string, maxTokens int) (string, string, int, error) {

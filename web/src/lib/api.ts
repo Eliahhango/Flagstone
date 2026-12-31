@@ -112,6 +112,8 @@ export interface Finding {
   flag_candidate: string;
   writeup_path: string;
   auto_generated: boolean;
+  proof_level: string;
+  report: string;
   created_at: string;
   updated_at: string;
 }
@@ -134,6 +136,8 @@ export interface FindingInput {
   poc_content?: string;
   flag_candidate?: string;
   writeup_path?: string;
+  proof_level?: string;
+  report?: string;
 }
 
 export interface PlatformCampaign {
@@ -300,6 +304,7 @@ export interface ProviderStatus {
   key_optional: boolean;
   source: string;
   profile_name: string;
+  fallbacks: number;
 }
 
 export interface DashboardData {
@@ -657,13 +662,16 @@ export const api = {
     }),
   getCampaign: (id: number) =>
     request<{ campaign: PlatformCampaign; current_run?: SolverRun }>(`/campaigns/${id}`),
+  resumeCampaign: (id: number) =>
+    request<{ campaign: PlatformCampaign }>(`/campaigns/${id}/resume`, { method: "POST", body: jsonBody({}) }),
   cancelCampaign: (id: number) =>
     request<{ campaign: PlatformCampaign }>(`/campaigns/${id}/cancel`, { method: "POST", body: jsonBody({}) }),
 
-  listFindings: (params?: { status?: string; severity?: string; limit?: number }) => {
+  listFindings: (params?: { status?: string; severity?: string; q?: string; limit?: number }) => {
     const qs = new URLSearchParams();
     if (params?.status) qs.set("status", params.status);
     if (params?.severity) qs.set("severity", params.severity);
+    if (params?.q) qs.set("q", params.q);
     if (params?.limit) qs.set("limit", String(params.limit));
     const q = qs.toString();
     return request<{ findings: Finding[] }>(`/findings${q ? `?${q}` : ""}`);
@@ -675,6 +683,12 @@ export const api = {
     request<{ finding: Finding }>(`/findings/${id}`, { method: "PUT", body: jsonBody(input) }),
   deleteFinding: (id: number) =>
     request<{ ok: boolean }>(`/findings/${id}`, { method: "DELETE" }),
+  generateFindingReport: (id: number) =>
+    request<{ finding: Finding }>(`/findings/${id}/report`, { method: "POST", body: jsonBody({}) }),
+  downloadFindingBundle: async (id: number) => {
+    const r = await requestFile(`/findings/${id}/bundle`);
+    return r.blob();
+  },
 };
 
 export function notifyRefresh() {

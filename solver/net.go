@@ -137,6 +137,11 @@ func checkRedirectScope(req *http.Request, via []*http.Request, maxHops int, sco
 
 // executeHTTPProbe performs one bounded HTTP request for an approved plan.
 func executeHTTPProbe(ctx context.Context, p plan, scope []db.ApprovedScopeEntry) (string, error) {
+	return executeHTTPProbeCore(ctx, p, scope, "", 0)
+}
+
+func executeHTTPProbeCore(ctx context.Context, p plan, scope []db.ApprovedScopeEntry, dir string, runID int64) (string, error) {
+	started := time.Now()
 	u, err := validateProbeURL(p.URL)
 	if err != nil {
 		return "", err
@@ -145,6 +150,7 @@ func executeHTTPProbe(ctx context.Context, p plan, scope []db.ApprovedScopeEntry
 	if err != nil {
 		return "", err
 	}
+	requestRaw := body
 	pctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	client := &http.Client{
@@ -167,13 +173,23 @@ func executeHTTPProbe(ctx context.Context, p plan, scope []db.ApprovedScopeEntry
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		recordTraffic(dir, TrafficRecord{RunID: runID, Action: "http_probe", Target: u.String(), Method: method,
+			RequestSHA256: sha256Hex([]byte(requestRaw)), RequestBytes: len(requestRaw), Error: err.Error(),
+			DurationMS: int(time.Since(started).Milliseconds())})
 		return "", err
 	}
 	defer resp.Body.Close()
 	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, MaxProbeRespBytes))
 	if err != nil {
+		recordTraffic(dir, TrafficRecord{RunID: runID, Action: "http_probe", Target: u.String(), Method: method,
+			RequestSHA256: sha256Hex([]byte(requestRaw)), RequestBytes: len(requestRaw), ResponseStatus: resp.StatusCode,
+			Error: err.Error(), DurationMS: int(time.Since(started).Milliseconds())})
 		return "", err
 	}
+	recordTraffic(dir, TrafficRecord{RunID: runID, Action: "http_probe", Target: u.String(), Method: method,
+		RequestSHA256: sha256Hex([]byte(requestRaw)), RequestBytes: len(requestRaw), ResponseStatus: resp.StatusCode,
+		ResponseSHA256: sha256Hex(rawBody), ResponseBytes: len(rawBody), ResponsePreview: previewText(rawBody, 500),
+		DurationMS: int(time.Since(started).Milliseconds())})
 	var b strings.Builder
 	fmt.Fprintf(&b, "HTTP %d %s\n", resp.StatusCode, resp.Status)
 	keys := make([]string, 0, len(resp.Header))
@@ -508,6 +524,26 @@ func sessionScopeEntries(p plan) ([]db.ApprovedScopeEntry, error) {
 			return nil, err
 		}
 		return []db.ApprovedScopeEntry{{Host: strings.ToLower(host), Port: port, Protocol: "tcp"}}, nil
+	case "port_scan":
+		host, _, _, err := normalizeTCPProbe(p.Host, 80, "")
+		if err != nil {
+			return nil, err
+		}
+		ports, err := parsePortSpec(p.Ports)
+		if err != nil {
+			return nil, err
+		}
+		entries := make([]db.ApprovedScopeEntry, 0, len(ports))
+		for _, port := range ports {
+			entries = append(entries, db.ApprovedScopeEntry{Host: strings.ToLower(host), Port: port, Protocol: "tcp"})
+		}
+		return entries, nil
+	case "http_fuzz":
+		e, err := httpProbeScope(p.URL)
+		if err != nil {
+			return nil, err
+		}
+		return []db.ApprovedScopeEntry{e}, nil
 	}
 	return nil, errors.New("action has no network scope")
 }
@@ -556,6 +592,10 @@ func scopeStrings(scope []db.ApprovedScopeEntry) []string {
 // executeHTTPSession performs bounded HTTP requests with a shared cookie jar,
 // following redirects within the session limits.
 func executeHTTPSession(ctx context.Context, p plan, scope []db.ApprovedScopeEntry, dir string) (string, error) {
+	return executeHTTPSessionCore(ctx, p, scope, dir, 0)
+}
+
+func executeHTTPSessionCore(ctx context.Context, p plan, scope []db.ApprovedScopeEntry, dir string, runID int64) (string, error) {
 	if err := normalizeHTTPSessionPlan(&p); err != nil {
 		return "", err
 	}
@@ -587,6 +627,7 @@ func executeHTTPSession(ctx context.Context, p plan, scope []db.ApprovedScopeEnt
 	var b strings.Builder
 	successes := 0
 	for i, reqPlan := range p.Urls {
+		reqStarted := time.Now()
 		raw := reqPlan.URL
 		method := reqPlan.Method
 		if origin, u := originOf(raw); u != nil {
@@ -614,6 +655,9 @@ func executeHTTPSession(ctx context.Context, p plan, scope []db.ApprovedScopeEnt
 		resp, derr := client.Do(req)
 		if derr != nil {
 			cancel()
+			recordTraffic(dir, TrafficRecord{RunID: runID, Action: "http_session", Target: raw, Method: method,
+				RequestSHA256: sha256Hex([]byte(reqPlan.Body)), RequestBytes: len(reqPlan.Body), Error: derr.Error(),
+				DurationMS: int(time.Since(reqStarted).Milliseconds())})
 			fmt.Fprintf(&b, "[request %d] %s %s failed: %v\n", i+1, method, raw, derr)
 			continue
 		}
@@ -621,9 +665,16 @@ func executeHTTPSession(ctx context.Context, p plan, scope []db.ApprovedScopeEnt
 		_ = resp.Body.Close()
 		cancel()
 		if berr != nil {
+			recordTraffic(dir, TrafficRecord{RunID: runID, Action: "http_session", Target: raw, Method: method,
+				RequestSHA256: sha256Hex([]byte(reqPlan.Body)), RequestBytes: len(reqPlan.Body), ResponseStatus: resp.StatusCode,
+				Error: berr.Error(), DurationMS: int(time.Since(reqStarted).Milliseconds())})
 			fmt.Fprintf(&b, "[request %d] %s %s body read failed: %v\n", i+1, method, raw, berr)
 			continue
 		}
+		recordTraffic(dir, TrafficRecord{RunID: runID, Action: "http_session", Target: raw, Method: method,
+			RequestSHA256: sha256Hex([]byte(reqPlan.Body)), RequestBytes: len(reqPlan.Body), ResponseStatus: resp.StatusCode,
+			ResponseSHA256: sha256Hex(rawBody), ResponseBytes: len(rawBody), ResponsePreview: previewText(rawBody, 500),
+			DurationMS: int(time.Since(reqStarted).Milliseconds())})
 		successes++
 		fmt.Fprintf(&b, "[request %d] %s %s -> HTTP %d %s\n", i+1, method, raw, resp.StatusCode, resp.Status)
 		if cl := resp.Header.Get("Location"); cl != "" {
@@ -705,6 +756,10 @@ func readLineBounded(conn net.Conn, limit int) ([]byte, error) {
 // exchanges. framing: none (read available bytes), line (until newline),
 // length4 (4-byte big-endian length prefix, pwntools-style).
 func executeTCPSession(ctx context.Context, p plan) (string, error) {
+	return executeTCPSessionCore(ctx, p, "", 0)
+}
+
+func executeTCPSessionCore(ctx context.Context, p plan, dir string, runID int64) (string, error) {
 	if err := normalizeTCPSessionPlan(&p); err != nil {
 		return "", err
 	}
@@ -751,6 +806,7 @@ func executeTCPSession(ctx context.Context, p plan) (string, error) {
 		if limit > MaxTCPProbeBytes {
 			limit = MaxTCPProbeBytes
 		}
+		exStarted := time.Now()
 		deadline := time.Now().Add(wait)
 		_ = conn.SetReadDeadline(deadline)
 		var raw []byte
@@ -774,6 +830,16 @@ func executeTCPSession(ctx context.Context, p plan) (string, error) {
 		default:
 			raw, rerr = io.ReadAll(io.LimitReader(conn, int64(limit)))
 		}
+		recordErr := ""
+		if rerr != nil && rerr != io.EOF {
+			if ne, ok := rerr.(net.Error); !ok || !ne.Timeout() {
+				recordErr = rerr.Error()
+			}
+		}
+		recordTraffic(dir, TrafficRecord{RunID: runID, Action: "tcp_session", Target: addr, Method: p.Framing,
+			RequestSHA256: sha256Hex([]byte(ex.Data)), RequestBytes: len(ex.Data),
+			ResponseSHA256: sha256Hex(raw), ResponseBytes: len(raw), ResponsePreview: previewText(raw, 500),
+			Error: recordErr, DurationMS: int(time.Since(exStarted).Milliseconds())})
 		fmt.Fprintf(&b, "[exchange %d] sent %d bytes; received %d bytes\n", i+1, len(ex.Data), len(raw))
 		if len(raw) > 0 {
 			if utf8.Valid(raw) && !strings.ContainsRune(string(raw), 0) {

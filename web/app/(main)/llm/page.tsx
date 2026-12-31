@@ -701,7 +701,10 @@ export default function LLMPage() {
                     {provider.configured ? "connected" : "not connected"}
                   </Badge>
                 </CardTitle>
-                <CardDescription className="text-xs">Source: {sourceLabel}</CardDescription>
+                <CardDescription className="text-xs">
+                  Source: {sourceLabel}
+                  {provider.fallbacks > 0 ? ` · ${provider.fallbacks} automatic fallback${provider.fallbacks === 1 ? "" : "s"}` : ""}
+                </CardDescription>
               </CardHeader>
             </Card>
             <Card size="sm">
@@ -797,10 +800,13 @@ export default function LLMPage() {
                           <div className="min-w-0 space-y-1">
                             <div className="flex flex-wrap items-center gap-2">
                               <span className="font-medium">{p.name}</span>
-                              {p.is_active ? <Badge>active</Badge> : null}
+                              {p.is_active ? <Badge>active</Badge> : <Badge variant="outline">fallback</Badge>}
                               <Badge variant="outline">{formatLabel(p.format)}</Badge>
                             </div>
                             <p className="text-muted-foreground break-all font-mono text-xs">{p.base_url}</p>
+                            {!p.is_active ? (
+                              <p className="text-muted-foreground text-[11px]">Used automatically if the active connection fails.</p>
+                            ) : null}
                           </div>
                           <div className="flex flex-wrap items-center gap-1.5">
                             {!p.is_active ? (

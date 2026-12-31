@@ -18,6 +18,7 @@ type Manager struct {
 	recorder  UsageRecorder
 	source    string
 	profile   string
+	fallbacks []Config
 }
 
 func NewManager(envCfg Config, maxCalls, maxTokens int, recorder UsageRecorder) *Manager {
@@ -87,12 +88,35 @@ func (m *Manager) Status() Status {
 	s := c.Status()
 	s.Source = source
 	s.ProfileName = profile
+	m.mu.RLock()
+	s.Fallbacks = len(m.fallbacks)
+	m.mu.RUnlock()
 	return s
+}
+
+// SetFallbacks sets ordered fallback connections for future calls. The
+// active connection is always tried first.
+func (m *Manager) SetFallbacks(cfgs []Config) {
+	m.mu.Lock()
+	m.fallbacks = append([]Config{}, cfgs...)
+	m.mu.Unlock()
+}
+
+// FallbackCount returns how many fallback connections are configured.
+func (m *Manager) FallbackCount() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.fallbacks)
 }
 
 func (m *Manager) Complete(ctx context.Context, prompt string, maxTokens int) (Result, error) {
 	c, _, _ := m.current()
-	return c.Complete(ctx, prompt, maxTokens)
+	m.mu.RLock()
+	fb := append([]Config{}, m.fallbacks...)
+	m.mu.RUnlock()
+	clone := c.Clone(1, 1<<30)
+	clone.SetFallbacks(fb)
+	return clone.Complete(ctx, prompt, maxTokens)
 }
 
 // Config returns a copy of the active connection settings when configured.
@@ -118,5 +142,10 @@ func (m *Manager) CloneForRun(maxCalls, maxTokens int) (*Client, bool) {
 	if !c.Configured() {
 		return nil, false
 	}
-	return c.Clone(maxCalls, maxTokens), true
+	m.mu.RLock()
+	fb := append([]Config{}, m.fallbacks...)
+	m.mu.RUnlock()
+	clone := c.Clone(maxCalls, maxTokens)
+	clone.SetFallbacks(fb)
+	return clone, true
 }

@@ -373,6 +373,12 @@ func runCommandWithOptions(ctx context.Context, dir, command string, timeout tim
 	if len(command) > 4000 || strings.ContainsRune(command, 0) {
 		return "", 0, errors.New("command is too long or invalid")
 	}
+	if err := checkCommandPolicy(command); err != nil {
+		return "", -1, err
+	}
+	if err := checkSQLMapPolicy(command); err != nil {
+		return "", -1, err
+	}
 	bwrap, err := exec.LookPath("bwrap")
 	if err != nil {
 		return "", 0, errors.New("bubblewrap (bwrap) is required for sandboxed command execution")

@@ -35,6 +35,7 @@ import { fmtTime } from "@/lib/utils";
 
 const STATUSES = ["draft", "in_review", "confirmed", "reported", "accepted", "resolved", "rejected"];
 const SEVERITIES = ["critical", "high", "medium", "low", "info"];
+const PROOF_LEVELS = ["verified", "observed", "claimed"];
 
 interface FindingForm {
   title: string;
@@ -51,6 +52,8 @@ interface FindingForm {
   poc_content: string;
   flag_candidate: string;
   writeup_path: string;
+  proof_level: string;
+  report: string;
 }
 
 const EMPTY_FORM: FindingForm = {
@@ -68,6 +71,8 @@ const EMPTY_FORM: FindingForm = {
   poc_content: "",
   flag_candidate: "",
   writeup_path: "",
+  proof_level: "claimed",
+  report: "",
 };
 
 function toForm(f: Finding): FindingForm {
@@ -86,6 +91,8 @@ function toForm(f: Finding): FindingForm {
     poc_content: f.poc_content ?? "",
     flag_candidate: f.flag_candidate ?? "",
     writeup_path: f.writeup_path ?? "",
+    proof_level: f.proof_level || "claimed",
+    report: f.report ?? "",
   };
 }
 
@@ -98,6 +105,7 @@ function findingMarkdown(form: FindingForm, meta: Finding | null): string {
   out.push(`# ${form.title.trim() || "Untitled finding"}`, "");
   out.push(`- **Severity:** ${form.severity || "medium"}`);
   out.push(`- **Status:** ${humanize(form.status || "draft")}`);
+  out.push(`- **Proof level:** ${humanize(form.proof_level || "claimed")}`);
   out.push(`- **Category:** ${form.category || "misc"}`);
   if (meta?.id) out.push(`- **Finding ID:** #${meta.id}`);
   if (meta?.auto_generated) out.push("- **Origin:** auto-generated from a Flagstone solver run");
@@ -112,28 +120,33 @@ function findingMarkdown(form: FindingForm, meta: Finding | null): string {
     if (!text) return;
     out.push(`## ${title}`, "", text, "");
   };
-  section("Summary", form.summary);
-  section("Vulnerability", form.vulnerability);
-  section("Impact", form.impact);
-  section("Reproduction", form.reproduction);
-  section("Remediation", form.remediation);
-  section("Evidence", form.evidence);
-  if (form.poc_content.trim() || form.poc_path.trim()) {
-    out.push("## Proof of Concept", "");
-    if (form.poc_path.trim()) out.push(`PoC file: \`${form.poc_path.trim()}\``, "");
-    if (form.poc_content.trim()) {
-      let longest = 0;
-      let current = 0;
-      for (const ch of form.poc_content) {
-        if (ch === "`") {
-          current += 1;
-          if (current > longest) longest = current;
-        } else {
-          current = 0;
+  const detailed = form.report.trim();
+  if (detailed) {
+    out.push(detailed, "");
+  } else {
+    section("Summary", form.summary);
+    section("Vulnerability", form.vulnerability);
+    section("Impact", form.impact);
+    section("Reproduction", form.reproduction);
+    section("Remediation", form.remediation);
+    section("Evidence", form.evidence);
+    if (form.poc_content.trim() || form.poc_path.trim()) {
+      out.push("## Proof of Concept", "");
+      if (form.poc_path.trim()) out.push(`PoC file: \`${form.poc_path.trim()}\``, "");
+      if (form.poc_content.trim()) {
+        let longest = 0;
+        let current = 0;
+        for (const ch of form.poc_content) {
+          if (ch === "`") {
+            current += 1;
+            if (current > longest) longest = current;
+          } else {
+            current = 0;
+          }
         }
+        const fence = "`".repeat(Math.max(3, longest + 1));
+        out.push(fence, form.poc_content.trim(), fence, "");
       }
-      const fence = "`".repeat(Math.max(3, longest + 1));
-      out.push(fence, form.poc_content.trim(), fence, "");
     }
   }
   if (form.flag_candidate.trim()) out.push("## Flag Candidate", "", `\`${form.flag_candidate.trim()}\``, "");
@@ -181,24 +194,45 @@ export default function FindingsPage() {
   const [statusFilter, setStatusFilter] = React.useState("all");
   const [severityFilter, setSeverityFilter] = React.useState("all");
   const [search, setSearch] = React.useState("");
+  const [query, setQuery] = React.useState("");
+  const [sortBy, setSortBy] = React.useState("updated");
+
+  React.useEffect(() => {
+    const timer = window.setTimeout(() => setQuery(search.trim()), 300);
+    return () => window.clearTimeout(timer);
+  }, [search]);
 
   const { data, loading, error, reload } = useAsyncData(
     () =>
       api.listFindings({
         status: statusFilter === "all" ? undefined : statusFilter,
         severity: severityFilter === "all" ? undefined : severityFilter,
+        q: query || undefined,
       }),
-    [statusFilter, severityFilter],
+    [statusFilter, severityFilter, query],
   );
 
   const findings = React.useMemo(() => data?.findings ?? [], [data]);
   const filtered = React.useMemo(() => {
-    const q = search.trim().toLowerCase();
-    if (!q) return findings;
-    return findings.filter((f) =>
-      [f.title, f.category, f.summary, f.vulnerability, f.impact].some((v) => (v ?? "").toLowerCase().includes(q)),
-    );
-  }, [findings, search]);
+    const list = [...findings];
+    if (sortBy === "severity") {
+      const rank: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
+      list.sort(
+        (a, b) =>
+          (rank[a.severity] ?? 9) - (rank[b.severity] ?? 9) ||
+          new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime(),
+      );
+    }
+    return list;
+  }, [findings, sortBy]);
+
+  function setUrlFinding(id: number | null) {
+    if (typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    if (id === null) url.searchParams.delete("id");
+    else url.searchParams.set("id", String(id));
+    window.history.replaceState(null, "", url.toString());
+  }
 
   const [selectedId, setSelectedId] = React.useState<number | null>(null);
   const requestedIdRef = React.useRef<number | null | undefined>(undefined);
@@ -215,8 +249,20 @@ export default function FindingsPage() {
   const [saveNote, setSaveNote] = React.useState("");
   const [copyNote, setCopyNote] = React.useState("");
   const [deleting, setDeleting] = React.useState(false);
+  const [bundleBusy, setBundleBusy] = React.useState(false);
+  const [reportBusy, setReportBusy] = React.useState(false);
 
   const dirty = JSON.stringify(form) !== baseline;
+
+  React.useEffect(() => {
+    if (!dirty) return;
+    const handler = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handler);
+    return () => window.removeEventListener("beforeunload", handler);
+  }, [dirty]);
 
   React.useEffect(() => {
     if (selectedId !== null || creating) return;
@@ -225,10 +271,13 @@ export default function FindingsPage() {
       const id = raw ? Number(raw) : NaN;
       requestedIdRef.current = Number.isInteger(id) && id > 0 ? id : null;
     }
-    const next = requestedIdRef.current ?? (findings.length > 0 ? findings[0].id : null);
+    const next = requestedIdRef.current ?? (filtered.length > 0 ? filtered[0].id : null);
     requestedIdRef.current = null;
-    if (next !== null) setSelectedId(next);
-  }, [findings, selectedId, creating]);
+    if (next !== null) {
+      setSelectedId(next);
+      setUrlFinding(next);
+    }
+  }, [filtered, selectedId, creating]);
 
   React.useEffect(() => {
     if (selectedId === null || creating) {
@@ -269,6 +318,7 @@ export default function FindingsPage() {
     if (dirty && !window.confirm("Discard unsaved changes to this finding?")) return;
     setCreating(false);
     setSelectedId(id);
+    setUrlFinding(id);
     setSaveError("");
     setSaveNote("");
     setEditorTab("write");
@@ -278,6 +328,7 @@ export default function FindingsPage() {
     if (dirty && !window.confirm("Discard unsaved changes to this finding?")) return;
     setCreating(true);
     setSelectedId(null);
+    setUrlFinding(null);
     setMeta(null);
     setForm(EMPTY_FORM);
     setBaseline(JSON.stringify(EMPTY_FORM));
@@ -312,6 +363,7 @@ export default function FindingsPage() {
       if (creating) {
         setCreating(false);
         setSelectedId(saved.id);
+        setUrlFinding(saved.id);
       }
       setSaveNote(`Saved at ${fmtTime(saved.updated_at)}.`);
       notifyRefresh();
@@ -320,6 +372,30 @@ export default function FindingsPage() {
       setSaveError(err instanceof Error ? err.message : "Save failed.");
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function writeDetailedReport() {
+    if (!meta || creating) return;
+    if (dirty && !window.confirm("The report writer will replace the detailed report and discard unsaved changes. Continue?")) return;
+    setReportBusy(true);
+    setSaveError("");
+    setSaveNote("");
+    try {
+      const res = await api.generateFindingReport(meta.id);
+      const saved = res.finding;
+      setMeta(saved);
+      const next = toForm(saved);
+      setForm(next);
+      setBaseline(JSON.stringify(next));
+      setEditorTab("preview");
+      setSaveNote("Detailed report generated from recorded evidence.");
+      notifyRefresh();
+      await reload(true);
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : "Report generation failed.");
+    } finally {
+      setReportBusy(false);
     }
   }
 
@@ -332,6 +408,7 @@ export default function FindingsPage() {
       await api.deleteFinding(meta.id);
       notifyRefresh();
       setSelectedId(null);
+      setUrlFinding(null);
       setMeta(null);
       setForm(EMPTY_FORM);
       setBaseline(JSON.stringify(EMPTY_FORM));
@@ -342,6 +419,21 @@ export default function FindingsPage() {
       setDeleting(false);
     }
   }
+
+  const saveRef = React.useRef<() => void>(() => undefined);
+  saveRef.current = () => {
+    if (!saving && !deleting) void save();
+  };
+  React.useEffect(() => {
+    const handler = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        saveRef.current();
+      }
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, []);
 
   async function copyMarkdown() {
     try {
@@ -357,6 +449,27 @@ export default function FindingsPage() {
     downloadText(`${slugify(form.title)}.md`, findingMarkdown(form, meta));
   }
 
+  async function downloadBundle() {
+    if (!meta || creating) return;
+    setBundleBusy(true);
+    setSaveError("");
+    try {
+      const blob = await api.downloadFindingBundle(meta.id);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${slugify(form.title)}-bundle.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : "Bundle export failed.");
+    } finally {
+      setBundleBusy(false);
+    }
+  }
+
   const markdown = React.useMemo(() => findingMarkdown(form, meta), [form, meta]);
   const showEditor = creating || selectedId !== null;
 
@@ -364,7 +477,7 @@ export default function FindingsPage() {
     <div className="space-y-4">
       <PageHeader
         title="Findings"
-        description="Write, review, and publish detailed vulnerability reports. Solver runs that recover a flag automatically draft a finding with reproduction steps, evidence, and a PoC; refine the report here and export it as Markdown."
+        description="Write, review, and publish detailed vulnerability reports. Solver runs that recover a flag automatically draft a Klen-style detailed report from recorded evidence, with reproduction steps, evidence, PoC, root cause, and remediation. Refine it here and export it as Markdown."
         actions={
           <>
             <Button size="sm" onClick={startNew}>
@@ -413,19 +526,32 @@ export default function FindingsPage() {
           </Select>
         </div>
         <div className="min-w-[200px] flex-1 space-y-1">
-          <Label className="text-xs text-muted-foreground">Search loaded findings</Label>
+          <Label className="text-xs text-muted-foreground">Search findings</Label>
           <div className="relative">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
             <Input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Title, category, description…"
+              placeholder="Title, category, description, evidence…"
               className="h-8 pl-8"
             />
           </div>
         </div>
+        <div className="space-y-1">
+          <Label className="text-xs text-muted-foreground">Sort</Label>
+          <Select value={sortBy} onValueChange={setSortBy}>
+            <SelectTrigger className="h-8 w-40">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="updated">Recently updated</SelectItem>
+              <SelectItem value="severity">Severity</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
         <p className="pb-1.5 text-muted-foreground text-xs">
-          {filtered.length} of {findings.length} finding{findings.length === 1 ? "" : "s"}
+          {filtered.length} finding{filtered.length === 1 ? "" : "s"}
+          {loading && data ? " · updating…" : ""}
         </p>
       </div>
 
@@ -475,6 +601,11 @@ export default function FindingsPage() {
                         <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                           <StatusBadge value={f.severity} />
                           <StatusBadge value={f.status} />
+                          {f.proof_level ? (
+                            <Badge variant="outline" className="text-[10px]">
+                              {f.proof_level}
+                            </Badge>
+                          ) : null}
                           {f.auto_generated ? (
                             <Badge variant="outline" className="text-[10px]">
                               auto
@@ -530,6 +661,11 @@ export default function FindingsPage() {
                         <CardTitle className="text-lg">
                           {creating ? "New finding" : meta?.title || form.title || "Finding"}
                         </CardTitle>
+                        {meta?.proof_level ? (
+                          <Badge variant="outline" className="text-[10px]">
+                            proof: {meta.proof_level}
+                          </Badge>
+                        ) : null}
                         {meta?.auto_generated ? (
                           <Badge variant="outline" className="text-[10px]">
                             auto-generated report
@@ -568,12 +704,39 @@ export default function FindingsPage() {
                         <Download /> Download .md
                       </Button>
                       {!creating && meta ? (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => void writeDetailedReport()}
+                          disabled={reportBusy || saving || deleting}
+                          title="Ask the active model to write the detailed report from recorded evidence"
+                        >
+                          <FileText /> {reportBusy ? "Writing report…" : "Write detailed report"}
+                        </Button>
+                      ) : null}
+                      {!creating && meta ? (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={downloadBundle}
+                          disabled={bundleBusy || dirty}
+                          title={dirty ? "Save changes before exporting the evidence bundle" : "Export finding, traffic chain, artifact hashes and PoC as JSON"}
+                        >
+                          <Download /> {bundleBusy ? "Exporting…" : "Evidence bundle"}
+                        </Button>
+                      ) : null}
+                      {!creating && meta ? (
                         <Button size="sm" variant="destructive" onClick={remove} disabled={deleting || saving}>
                           <Trash2 /> {deleting ? "Deleting…" : "Delete"}
                         </Button>
                       ) : null}
-                      <Button size="sm" onClick={save} disabled={saving || deleting}>
-                        <Save /> {saving ? "Saving…" : "Save finding"}
+                      <Button
+                        size="sm"
+                        onClick={save}
+                        disabled={saving || deleting || (!dirty && !creating)}
+                        title="Save (Ctrl+S)"
+                      >
+                        <Save /> {saving ? "Saving…" : !dirty && !creating ? "Saved" : "Save finding"}
                       </Button>
                     </div>
                   </div>
@@ -599,7 +762,7 @@ export default function FindingsPage() {
                           maxLength={200}
                         />
                       </div>
-                      <div className="grid gap-3 sm:grid-cols-3">
+                      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                         <div className="space-y-1.5">
                           <Label htmlFor="finding-category">Category</Label>
                           <Input
@@ -640,6 +803,21 @@ export default function FindingsPage() {
                             </SelectContent>
                           </Select>
                         </div>
+                        <div className="space-y-1.5">
+                          <Label>Proof level</Label>
+                          <Select value={form.proof_level} onValueChange={(v) => update("proof_level", v)}>
+                            <SelectTrigger className="w-full">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {PROOF_LEVELS.map((s) => (
+                                <SelectItem key={s} value={s}>
+                                  {s}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
                       </div>
                       <div className="space-y-1.5">
                         <Label htmlFor="finding-summary">Executive summary</Label>
@@ -653,6 +831,19 @@ export default function FindingsPage() {
                         />
                       </div>
                       <div className="grid gap-4">
+                        <div className="space-y-1.5">
+                          <Label htmlFor="finding-report">Detailed report (Markdown)</Label>
+                          <p className="text-muted-foreground text-xs">
+                            Klen-style full report with Overview, Impact, Affected scope, Reproduction steps, Evidence, PoC, Root cause, and Remediation. Solver runs write this automatically from recorded evidence.
+                          </p>
+                          <Textarea
+                            id="finding-report"
+                            value={form.report}
+                            onChange={(e) => update("report", e.target.value)}
+                            placeholder={"## Overview\n...\n## Impact\n...\n## Affected scope\n...\n## Reproduction steps\n...\n## Evidence\n...\n## PoC\n...\n## Root cause\n...\n## Remediation\n..."}
+                            className="min-h-[420px] font-mono text-xs"
+                          />
+                        </div>
                         <div className="space-y-1.5">
                           <Label htmlFor="finding-vuln">Vulnerability details</Label>
                           <Textarea

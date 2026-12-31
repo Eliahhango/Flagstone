@@ -224,8 +224,15 @@ CREATE TABLE IF NOT EXISTS findings (
     flag_candidate text NOT NULL DEFAULT '',
     writeup_path text NOT NULL DEFAULT '',
     auto_generated boolean NOT NULL DEFAULT true,
+    proof_level text NOT NULL DEFAULT 'claimed',
+    report text NOT NULL DEFAULT '',
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uq_findings_run ON findings(run_id) WHERE run_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_findings_status ON findings(status, severity, id DESC);
+-- Evidence grade for a finding: verified (server/platform accepted), observed
+-- (recorded tool/network evidence exists), or claimed (assertion only).
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS proof_level text NOT NULL DEFAULT 'claimed';
+-- Full Klen-style detailed Markdown report written from recorded evidence.
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS report text NOT NULL DEFAULT '';

@@ -39,6 +39,8 @@ type plan struct {
 	Category       string            `json:"category"`
 	Offset         int               `json:"offset"`
 	Limit          int               `json:"limit"`
+	Ports          string            `json:"ports"`
+	Paths          []string          `json:"paths"`
 }
 
 // exchange is one send/recv round in a tcp_session action.
@@ -61,6 +63,8 @@ var allowedActions = map[string]bool{
 	"tcp_probe":     true,
 	"http_session":  true,
 	"tcp_session":   true,
+	"port_scan":     true,
+	"http_fuzz":     true,
 	"add_note":      true,
 	"read_notes":    true,
 	"read_playbook": true,
@@ -141,6 +145,14 @@ func parsePlan(reply string) (plan, error) {
 		if err := normalizeTCPSessionPlan(&p); err != nil {
 			return p, err
 		}
+	case "port_scan":
+		if err := normalizePortScanPlan(&p); err != nil {
+			return p, err
+		}
+	case "http_fuzz":
+		if err := normalizeHTTPFuzzPlan(&p); err != nil {
+			return p, err
+		}
 	case "add_note":
 		if strings.TrimSpace(p.Text) == "" {
 			return p, fmt.Errorf("action add_note requires text")
@@ -202,6 +214,8 @@ You must reply with ONE JSON object and nothing else. No markdown fences, no pro
 {"thought":"...","action":"http_session","urls":[{"url":"http://.../login","method":"POST","body":"u=a&p=b","headers":{"Content-Type":"application/x-www-form-urlencoded"}},{"url":"http://.../me"}]}
 {"thought":"...","action":"tcp_session","host":"127.0.0.1","port":1337,"framing":"line","exchanges":[{"data":"hello\n","recv_bytes":4096,"wait_ms":1000}]}
 {"thought":"...","action":"tcp_session","host":"127.0.0.1","port":1337,"framing":"recv_until","exchanges":[{"data":"...","until":"/end of turn/","max_wait_ms":3000}]}
+{"thought":"...","action":"port_scan","host":"127.0.0.1","ports":"22,80,443,8000-8010"}
+{"thought":"...","action":"http_fuzz","method":"GET","url":"http://127.0.0.1:8080","paths":["/admin","/api/users","/.env"],"headers":{"Cookie":"a=b"}}
 {"thought":"...","action":"submit","flag":"flag{...}","writeup":"# ...explanation of vulnerability and exploit steps...","summary":"one line"}
 
 Tool notes:
@@ -216,6 +230,8 @@ Tool notes:
 - http_probe (method GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS, optional headers and body) and tcp_probe (host, port, data) pause for explicit human approval and make ONE bounded request to the exact target shown. Prefer local analysis first; use them when the challenge targets a service.
 - http_session and tcp_session run multiple HTTP exchanges (with a cookie jar and redirects) or TCP send/recv exchanges WITHOUT per-request approval only for host:port/protocol targets already in the run's approved scope. Any target outside approved scope still pauses for human approval. Prefer sessions for iterative web/pwn interaction after the first approved probe. cookies persist across http_session actions within a run; the jar is reloaded automatically. Redirect targets are also checked against approved scope. tcp_session framing recv_until reads until the exchange "until" literal (or /regex/) appears or max_wait_ms elapses.
 - Routing rule: use the matching Playbook knowledge first for technique strategy, notes (add_note/read_notes) for memory across steps, pre-computed triage for artifact facts, and sessions for remote targets. Do not re-derive what the playbook, notes, or triage already state.
+- port_scan runs a bounded TCP connect scan with short service banners. It pauses for human approval unless every host:port is already in the run's approved scope. Use it to discover the service surface before web/pwn exploitation.
+- http_fuzz sends bounded requests to paths under one base URL, reusing session cookies and not following redirects. It pauses for approval when the base host:port is outside scope. Use it to enumerate web routes, vhosts, backups, and auth boundaries after reading the source or playbook.
 - For ELF attachments Flagstone copies the matching interpreter (ld) and libc.so.6 into the workspace; use pwntools with pwn.ELF(path, libc='./libc.so.6', ld='./'+ldName) from run_python when pwntools is installed in the sandbox image.
 - Never inline or guess an expected flag; never try to bypass flag verification. Submit only a flag found in the challenge evidence.
 - Before submitting, write a complete reproducible PoC script (e.g. solve.py) into the workspace when the challenge requires one, and include a full writeup explaining the vulnerability, method, and how the script derives/verifies the flag.

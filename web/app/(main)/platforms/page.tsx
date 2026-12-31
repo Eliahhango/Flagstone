@@ -14,6 +14,7 @@ import {
   Plus,
   RefreshCw,
   RotateCw,
+  Search,
   Square,
   Trash2,
 } from "lucide-react";
@@ -45,7 +46,7 @@ import {
   type PlatformChallenge,
   type PlatformPage,
 } from "@/lib/api";
-import { fmtTime } from "@/lib/utils";
+import { cn, fmtTime } from "@/lib/utils";
 
 interface PlatformForm {
   name: string;
@@ -62,26 +63,198 @@ interface PlatformForm {
   reconnect: boolean;
 }
 
-const CUSTOM_CONFIG_TEMPLATE = `{
-  "login_path": "/login",
-  "login_method": "form",
-  "username_field": "username",
-  "password_field": "password",
-  "challenges_path": "/api/challenges",
-  "id_field": "id",
-  "title_field": "title",
-  "category_field": "category",
-  "description_field": "description",
-  "files_field": "files",
-  "solved_field": "solved",
-  "challenge_detail_path": "/api/challenges/{id}",
-  "submit_path": "/api/challenges/{id}/submit",
-  "submit_method": "POST",
-  "submit_format": "json",
-  "submit_id_field": "challenge_id",
-  "submit_flag_field": "flag",
-  "submit_success_field": "success"
-}`;
+const CUSTOM_TEMPLATES: Record<string, { label: string; authMode: string; config: Record<string, unknown> }> = {
+  form: {
+    label: "Form login + JSON API",
+    authMode: "password",
+    config: {
+      login_path: "/login",
+      login_method: "form",
+      username_field: "username",
+      password_field: "password",
+      challenges_path: "/api/challenges",
+      id_field: "id",
+      title_field: "title",
+      category_field: "category",
+      description_field: "description",
+      files_field: "files",
+      solved_field: "solved",
+      challenge_detail_path: "/api/challenges/{id}",
+      submit_path: "/api/challenges/{id}/submit",
+      submit_method: "POST",
+      submit_format: "json",
+      submit_id_field: "challenge_id",
+      submit_flag_field: "flag",
+      submit_success_field: "success",
+    },
+  },
+  json: {
+    label: "JSON login + JSON API",
+    authMode: "password",
+    config: {
+      login_path: "/api/login",
+      login_method: "json",
+      username_field: "username",
+      password_field: "password",
+      login_token_field: "token",
+      challenges_path: "/api/challenges",
+      items_path: "data.challenges",
+      id_field: "id",
+      title_field: "title",
+      category_field: "category",
+      description_field: "description",
+      files_field: "files",
+      solved_field: "solved",
+      challenge_detail_path: "/api/challenges/{id}",
+      submit_path: "/api/challenges/{id}/submit",
+      submit_method: "POST",
+      submit_format: "json",
+      submit_id_field: "challenge_id",
+      submit_flag_field: "flag",
+      submit_success_field: "success",
+    },
+  },
+  token: {
+    label: "API token + JSON API",
+    authMode: "token",
+    config: {
+      token_header: "Authorization",
+      token_prefix: "Bearer ",
+      challenges_path: "/api/challenges",
+      id_field: "id",
+      title_field: "title",
+      category_field: "category",
+      description_field: "description",
+      files_field: "files",
+      solved_field: "solved",
+      challenge_detail_path: "/api/challenges/{id}",
+      submit_path: "/api/challenges/{id}/submit",
+      submit_method: "POST",
+      submit_format: "json",
+      submit_id_field: "challenge_id",
+      submit_flag_field: "flag",
+      submit_success_field: "success",
+    },
+  },
+};
+
+interface GuidedField {
+  key: string;
+  label: string;
+  placeholder?: string;
+  help?: string;
+  options?: string[];
+}
+
+const GUIDED_GROUPS: { title: string; description: string; fields: GuidedField[] }[] = [
+  {
+    title: "Login",
+    description: "How Flagstone signs in to the platform.",
+    fields: [
+      { key: "login_path", label: "Login path", placeholder: "/login" },
+      { key: "login_method", label: "Login request type", options: ["form", "json"] },
+      { key: "username_field", label: "Username field", placeholder: "username" },
+      { key: "password_field", label: "Password field", placeholder: "password" },
+      { key: "csrf_field", label: "CSRF field", placeholder: "csrf_token", help: "Hidden form field or meta name. Leave blank if not used." },
+      { key: "login_token_field", label: "Token response field", placeholder: "token", help: "JSON path to the token in a JSON login response." },
+      { key: "login_failure_contains", label: "Login failure text", placeholder: "invalid credentials", help: "Text that marks a failed login. Optional." },
+    ],
+  },
+  {
+    title: "Challenge list and details",
+    description: "Where challenge JSON lives and which field names it uses.",
+    fields: [
+      { key: "challenges_path", label: "Challenge list path", placeholder: "/api/challenges" },
+      { key: "items_path", label: "Challenge array path", placeholder: "data.challenges", help: "Leave blank to auto-detect common shapes." },
+      { key: "id_field", label: "ID field", placeholder: "id" },
+      { key: "title_field", label: "Title field", placeholder: "title" },
+      { key: "category_field", label: "Category field", placeholder: "category" },
+      { key: "description_field", label: "Description field", placeholder: "description" },
+      { key: "files_field", label: "Files field", placeholder: "files" },
+      { key: "solved_field", label: "Solved field", placeholder: "solved" },
+      { key: "challenge_detail_path", label: "Challenge detail path", placeholder: "/api/challenges/{id}", help: "{id} becomes the challenge ID. Optional." },
+    ],
+  },
+  {
+    title: "Flag submission",
+    description: "How Flagstone sends candidate flags for verification.",
+    fields: [
+      { key: "submit_path", label: "Submit path", placeholder: "/api/challenges/{id}/submit" },
+      { key: "submit_method", label: "Submit method", options: ["POST", "PUT", "PATCH"] },
+      { key: "submit_format", label: "Submit format", options: ["json", "form"] },
+      { key: "submit_id_field", label: "Challenge ID field", placeholder: "challenge_id" },
+      { key: "submit_flag_field", label: "Flag field", placeholder: "flag" },
+      { key: "submit_success_field", label: "Success field", placeholder: "success", help: "JSON field that marks an accepted flag." },
+      { key: "submit_success_value", label: "Success value", placeholder: "true", help: "Value that means the flag was accepted." },
+      { key: "submit_success_contains", label: "Success text", placeholder: "correct", help: "Text that means accepted. Optional." },
+      { key: "submit_failure_contains", label: "Failure text", placeholder: "incorrect", help: "Text that means rejected. Optional." },
+    ],
+  },
+];
+
+function GuidedCustomConfig({
+  config,
+  disabled,
+  onChange,
+}: {
+  config: Record<string, unknown>;
+  disabled?: boolean;
+  onChange: (key: string, value: string) => void;
+}) {
+  function stringValue(key: string) {
+    const value = config[key];
+    return typeof value === "string" ? value : value === undefined || value === null ? "" : String(value);
+  }
+  return (
+    <div className="space-y-4">
+      {GUIDED_GROUPS.map((group) => (
+        <section key={group.title} className="space-y-2">
+          <div>
+            <h4 className="font-medium text-sm">{group.title}</h4>
+            <p className="text-muted-foreground text-xs">{group.description}</p>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            {group.fields.map((field) => {
+              const id = `pf-custom-${field.key}`;
+              const value = stringValue(field.key);
+              return (
+                <div key={field.key} className="space-y-1">
+                  <Label htmlFor={id} className="text-xs">
+                    {field.label}
+                  </Label>
+                  {field.options ? (
+                    <Select value={value || field.options[0]} onValueChange={(v) => onChange(field.key, v)} disabled={disabled}>
+                      <SelectTrigger id={id} className="w-full">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {field.options.map((option) => (
+                          <SelectItem key={option} value={option}>
+                            {option}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  ) : (
+                    <Input
+                      id={id}
+                      value={value}
+                      onChange={(e) => onChange(field.key, e.target.value)}
+                      placeholder={field.placeholder}
+                      className="h-8 font-mono text-xs"
+                      disabled={disabled}
+                    />
+                  )}
+                  {field.help ? <p className="text-muted-foreground text-[11px]">{field.help}</p> : null}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      ))}
+    </div>
+  );
+}
 
 const CAMPAIGN_ACTIVE = new Set(["queued", "running", "waiting_approval"]);
 
@@ -124,6 +297,10 @@ export default function PlatformsPage() {
   const [form, setForm] = React.useState<PlatformForm>(EMPTY_FORM);
   const [formError, setFormError] = React.useState("");
   const [saving, setSaving] = React.useState(false);
+  const [customMode, setCustomMode] = React.useState<"guided" | "advanced">("guided");
+  const [templateKey, setTemplateKey] = React.useState("form");
+  const [challengeSearch, setChallengeSearch] = React.useState("");
+  const [onlyUnsolved, setOnlyUnsolved] = React.useState(false);
 
   const [campaigns, setCampaigns] = React.useState<PlatformCampaign[]>([]);
   const [campaignSteps, setCampaignSteps] = React.useState("12");
@@ -133,6 +310,30 @@ export default function PlatformsPage() {
 
   const platforms = listData?.platforms ?? [];
   const isTokenMode = form.kind === "rctf" || form.auth_mode === "token";
+  const customConfigObject = React.useMemo<Record<string, unknown> | null>(() => {
+    if (form.kind !== "custom") return {};
+    const raw = form.config.trim();
+    if (!raw) return {};
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }, [form.kind, form.config]);
+  const visibleChallenges = React.useMemo(() => {
+    const q = challengeSearch.trim().toLowerCase();
+    return challenges.filter((ch) => {
+      if (onlyUnsolved && ch.solved) return false;
+      if (!q) return true;
+      return [ch.title, ch.remote_id, ch.category, ch.difficulty, ch.description, ch.connection_info].some((v) =>
+        (v ?? "").toLowerCase().includes(q),
+      );
+    });
+  }, [challenges, challengeSearch, onlyUnsolved]);
 
   React.useEffect(() => {
     if (selectedId === null && platforms.length > 0) {
@@ -155,6 +356,8 @@ export default function PlatformsPage() {
   }, []);
 
   React.useEffect(() => {
+    setChallengeSearch("");
+    setOnlyUnsolved(false);
     if (selectedId === null) {
       setPlatform(null);
       setChallenges([]);
@@ -211,6 +414,22 @@ export default function PlatformsPage() {
     return () => window.clearInterval(timer);
   }, [selectedId, hasActiveCampaign, loadCampaigns]);
 
+  // Refresh platform challenge state when the active campaign reaches a final state.
+  const prevCampaignActive = React.useRef(false);
+  const prevCampaignPlatform = React.useRef<number | null>(null);
+  React.useEffect(() => {
+    if (prevCampaignPlatform.current !== selectedId) {
+      prevCampaignPlatform.current = selectedId;
+      prevCampaignActive.current = hasActiveCampaign;
+      return;
+    }
+    if (prevCampaignActive.current && !hasActiveCampaign && selectedId !== null) {
+      void loadDetail(selectedId, true);
+      void reload(true);
+    }
+    prevCampaignActive.current = hasActiveCampaign;
+  }, [campaigns, hasActiveCampaign, selectedId, loadDetail, reload]);
+
   React.useEffect(() => {
     if (selectedId !== null && platform && platform.has_session) {
       void loadPage(selectedId, "/challenges");
@@ -234,6 +453,8 @@ export default function PlatformsPage() {
     setEditing(null);
     setForm(EMPTY_FORM);
     setFormError("");
+    setCustomMode("guided");
+    setTemplateKey("form");
     setDialogOpen(true);
   }
 
@@ -254,7 +475,42 @@ export default function PlatformsPage() {
       reconnect: false,
     });
     setFormError("");
+    setCustomMode("guided");
+    setTemplateKey(p.kind === "custom" && p.auth_mode === "token" ? "token" : "form");
     setDialogOpen(true);
+  }
+
+  function applyCustomTemplate(key: string) {
+    const template = CUSTOM_TEMPLATES[key];
+    if (!template) return;
+    setTemplateKey(key);
+    setCustomMode("guided");
+    setForm((prev) => ({
+      ...prev,
+      kind: "custom",
+      auth_mode: template.authMode,
+      config: JSON.stringify(template.config, null, 2),
+    }));
+  }
+
+  function updateCustomConfig(key: string, value: string) {
+    setForm((prev) => {
+      let obj: Record<string, unknown> = {};
+      try {
+        const parsed: unknown = JSON.parse(prev.config);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          obj = parsed as Record<string, unknown>;
+        } else {
+          return prev;
+        }
+      } catch {
+        return prev;
+      }
+      const trimmed = value.trim();
+      if (trimmed === "") delete obj[key];
+      else obj[key] = trimmed;
+      return { ...prev, config: JSON.stringify(obj, null, 2) };
+    });
   }
 
   async function submitForm(e: React.FormEvent) {
@@ -434,6 +690,15 @@ export default function PlatformsPage() {
     });
   }
 
+  async function resumeCampaign(p: Platform, c: PlatformCampaign) {
+    await runAction(`resume-campaign-${c.id}`, async () => {
+      const res = await api.resumeCampaign(c.id);
+      setCampaigns((prev) => prev.map((item) => (item.id === c.id ? { ...item, ...res.campaign } : item)));
+      setActionNote(`Campaign #${c.id} resumed. It will continue with the remaining unsolved challenges.`);
+      await loadCampaigns(p.id, true);
+    });
+  }
+
   async function cancelCampaign(p: Platform, c: PlatformCampaign) {
     await runAction(`cancel-campaign-${c.id}`, async () => {
       const res = await api.cancelCampaign(c.id);
@@ -594,8 +859,13 @@ export default function PlatformsPage() {
                         </CardTitle>
                         <CardDescription>
                           Take control of this platform: sync every unsolved challenge, import it, run the solver until a
-                          flag is recovered, verify the flag on the platform, and auto-draft a finding report. One
-                          campaign runs per platform at a time, and every result is shown honestly below.
+                          flag is recovered, verify the flag on the platform, and auto-draft a finding report. Retries
+                          continue the same run with fresh steps so triage, notes, PoC files and the full transcript
+                          stay in context. One campaign runs per platform at a time, and every result is shown
+                          honestly below.{" "}
+                          <Link href="/findings" className="text-primary underline-offset-2 hover:underline">
+                            Open findings
+                          </Link>
                         </CardDescription>
                       </div>
                       <div className="flex shrink-0 flex-wrap items-end gap-2">
@@ -700,6 +970,36 @@ export default function PlatformsPage() {
                                     </p>
                                   ) : null}
                                   {c.error ? <p className="text-destructive text-xs">{c.error}</p> : null}
+                                  {c.total > 0 ? (
+                                    <div className="mt-2 max-w-md">
+                                      <div className="mb-1 flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                                        <span>
+                                          {c.solved + c.failed + c.skipped} of {c.total} processed
+                                        </span>
+                                        <span>
+                                          {Math.min(
+                                            100,
+                                            Math.round(((c.solved + c.failed + c.skipped) / c.total) * 100),
+                                          )}
+                                          %
+                                        </span>
+                                      </div>
+                                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                                        <div
+                                          className={cn(
+                                            "h-full rounded-full transition-all",
+                                            c.status === "completed" ? "bg-emerald-500" : "bg-primary",
+                                          )}
+                                          style={{
+                                            width: `${Math.min(
+                                              100,
+                                              Math.round(((c.solved + c.failed + c.skipped) / c.total) * 100),
+                                            )}%`,
+                                          }}
+                                        />
+                                      </div>
+                                    </div>
+                                  ) : null}
                                 </div>
                                 {active ? (
                                   <Button
@@ -709,6 +1009,15 @@ export default function PlatformsPage() {
                                     disabled={busyAction !== ""}
                                   >
                                     <Square /> {busyAction === `cancel-campaign-${c.id}` ? "Cancelling…" : "Cancel"}
+                                  </Button>
+                                ) : c.status === "paused" ? (
+                                  <Button
+                                    size="xs"
+                                    variant="outline"
+                                    onClick={() => resumeCampaign(platform, c)}
+                                    disabled={busyAction !== ""}
+                                  >
+                                    <RotateCw /> {busyAction === `resume-campaign-${c.id}` ? "Resuming…" : "Resume"}
                                   </Button>
                                 ) : null}
                               </div>
@@ -861,7 +1170,34 @@ export default function PlatformsPage() {
                       </p>
                     ) : (
                       <div className="space-y-2">
-                        {challenges.map((ch) => {
+                        <div className="flex flex-wrap items-center gap-2 pb-1">
+                          <div className="relative min-w-[180px] flex-1">
+                            <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                            <Input
+                              value={challengeSearch}
+                              onChange={(e) => setChallengeSearch(e.target.value)}
+                              placeholder="Filter by title, category, or ID…"
+                              className="h-8 pl-8"
+                            />
+                          </div>
+                          <label className="flex items-center gap-2 text-xs">
+                            <input
+                              type="checkbox"
+                              checked={onlyUnsolved}
+                              onChange={(e) => setOnlyUnsolved(e.target.checked)}
+                            />
+                            Unsolved only
+                          </label>
+                          <span className="text-muted-foreground text-xs">
+                            {visibleChallenges.length} of {challenges.length}
+                          </span>
+                        </div>
+                        {visibleChallenges.length === 0 ? (
+                          <p className="rounded-lg border border-dashed px-3 py-6 text-center text-muted-foreground text-sm">
+                            No challenge matches this filter.
+                          </p>
+                        ) : null}
+                        {visibleChallenges.map((ch) => {
                           const importing = busyAction === `import-${ch.remote_id}`;
                           return (
                             <div key={ch.remote_id} className="rounded-lg border px-3 py-2.5">
@@ -924,7 +1260,7 @@ export default function PlatformsPage() {
       )}
 
       <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
-        <DialogContent className="sm:max-w-2xl">
+        <DialogContent className="sm:max-w-3xl">
           <DialogHeader>
             <DialogTitle>{editing ? "Edit platform" : "Connect CTF platform"}</DialogTitle>
             <DialogDescription>
@@ -949,14 +1285,17 @@ export default function PlatformsPage() {
                 <Label htmlFor="pf-kind">Platform type</Label>
                 <Select
                   value={form.kind}
-                  onValueChange={(v) =>
+                  onValueChange={(v) => {
+                    if (v === "custom") {
+                      applyCustomTemplate(templateKey);
+                      return;
+                    }
                     setForm({
                       ...form,
                       kind: v,
                       auth_mode: v === "rctf" ? "token" : form.auth_mode,
-                      config: v === "custom" && !form.config.trim() ? CUSTOM_CONFIG_TEMPLATE : form.config,
-                    })
-                  }
+                    });
+                  }}
                 >
                   <SelectTrigger id="pf-kind" className="w-full">
                     <SelectValue />
@@ -980,31 +1319,80 @@ export default function PlatformsPage() {
                 />
               </div>
               {form.kind === "custom" ? (
-                <div className="space-y-1.5 sm:col-span-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <Label htmlFor="pf-config">Adapter config (JSON)</Label>
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="outline"
-                      onClick={() => setForm({ ...form, config: CUSTOM_CONFIG_TEMPLATE })}
-                    >
-                      Load example
-                    </Button>
+                <div className="space-y-3 rounded-lg border bg-muted/20 p-3 sm:col-span-2">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="space-y-1">
+                      <Label>Adapter settings</Label>
+                      <p className="text-muted-foreground text-xs">
+                        Enter your platform endpoints below, or switch to advanced JSON for extra fields. Paths are
+                        relative to the base URL. The password or token is stored separately and stays encrypted.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Select value={templateKey} onValueChange={applyCustomTemplate}>
+                        <SelectTrigger className="h-7 w-auto text-xs" aria-label="Adapter template">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {Object.entries(CUSTOM_TEMPLATES).map(([key, template]) => (
+                            <SelectItem key={key} value={key}>
+                              {template.label}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant={customMode === "guided" ? "default" : "outline"}
+                        onClick={() => setCustomMode("guided")}
+                      >
+                        Guided
+                      </Button>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant={customMode === "advanced" ? "default" : "outline"}
+                        onClick={() => setCustomMode("advanced")}
+                      >
+                        Advanced JSON
+                      </Button>
+                    </div>
                   </div>
-                  <Textarea
-                    id="pf-config"
-                    value={form.config}
-                    onChange={(e) => setForm({ ...form, config: e.target.value })}
-                    placeholder={CUSTOM_CONFIG_TEMPLATE}
-                    className="min-h-[220px] font-mono text-xs"
-                    spellCheck={false}
-                  />
-                  <p className="text-muted-foreground text-xs">
-                    Describes the login endpoint (form or JSON, with optional CSRF and extra fields), the JSON
-                    challenge list/detail, and the flag-submit endpoint. Paths are relative to the base URL; the
-                    password/token stays in the separate credential field and is encrypted on the server.
-                  </p>
+                  {customMode === "guided" ? (
+                    customConfigObject ? (
+                      <GuidedCustomConfig config={customConfigObject} onChange={updateCustomConfig} />
+                    ) : (
+                      <div className="space-y-2">
+                        <ErrorAlert message="Adapter config is not valid JSON. Switch to Advanced JSON to fix it." />
+                        <Button type="button" size="xs" variant="outline" onClick={() => setCustomMode("advanced")}>
+                          Open advanced editor
+                        </Button>
+                      </div>
+                    )
+                  ) : (
+                    <div className="space-y-1.5">
+                      <Label htmlFor="pf-config" className="text-xs">
+                        Adapter config JSON
+                      </Label>
+                      <Textarea
+                        id="pf-config"
+                        value={form.config}
+                        onChange={(e) => setForm({ ...form, config: e.target.value })}
+                        placeholder={JSON.stringify(CUSTOM_TEMPLATES.form.config, null, 2)}
+                        className="min-h-[260px] font-mono text-xs"
+                        spellCheck={false}
+                      />
+                      {customConfigObject === null ? (
+                        <ErrorAlert message="This is not valid JSON yet. Fix the syntax before saving." />
+                      ) : (
+                        <p className="text-muted-foreground text-xs">
+                          Valid JSON. Extra options such as <code>login_extra</code>, <code>csrf_header</code>, and
+                          field mappings are accepted here.
+                        </p>
+                      )}
+                    </div>
+                  )}
                 </div>
               ) : null}
               <div className="space-y-1.5">

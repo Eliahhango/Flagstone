@@ -11,6 +11,7 @@ import (
 	"github.com/Eliahhango/Flagstone/db"
 	"github.com/Eliahhango/Flagstone/logbuf"
 	"github.com/Eliahhango/Flagstone/platform"
+	"github.com/Eliahhango/Flagstone/provider"
 )
 
 var campaignPollInterval = 200 * time.Millisecond
@@ -96,6 +97,71 @@ func (s *Server) handleStartCampaign(w http.ResponseWriter, r *http.Request) {
 	})
 	s.launchCampaign(campaign.ID, p)
 	writeJSON(w, http.StatusCreated, map[string]any{"campaign": campaign})
+}
+
+type campaignConflictError struct{ msg string }
+
+func (e campaignConflictError) Error() string { return e.msg }
+
+// prepareCampaignResume validates and queues a paused campaign, then launches
+// its runner. It audits the resume action under the given action name.
+func (s *Server) prepareCampaignResume(ctx context.Context, campaign db.PlatformCampaign, action string) (db.PlatformCampaign, db.Platform, error) {
+	if campaign.Status != "paused" {
+		return campaign, db.Platform{}, campaignConflictError{fmt.Sprintf("campaign #%d is %s; only paused campaigns can be resumed", campaign.ID, campaign.Status)}
+	}
+	if !s.provider.Configured() {
+		return campaign, db.Platform{}, provider.ErrNotConfigured
+	}
+	if active, err := s.store.ActivePlatformCampaign(ctx, campaign.PlatformID); err == nil {
+		return campaign, db.Platform{}, campaignConflictError{fmt.Sprintf("campaign #%d is still %s for this platform", active.ID, active.Status)}
+	} else if !errors.Is(err, db.ErrNotFound) {
+		return campaign, db.Platform{}, err
+	}
+	p, err := s.store.GetPlatform(ctx, campaign.PlatformID)
+	if err != nil {
+		return campaign, db.Platform{}, err
+	}
+	campaign.Status = "queued"
+	campaign.Error = ""
+	campaign.FinishedAt = nil
+	campaign.Total, campaign.Solved, campaign.Failed, campaign.Skipped = 0, 0, 0, 0
+	campaign.CurrentRemoteID, campaign.CurrentTitle = "", ""
+	campaign.CurrentChallengeID, campaign.CurrentRunID = nil, nil
+	if strings.TrimSpace(campaign.Summary) != "" {
+		campaign.Summary = truncateRunes(campaign.Summary+"\n", 16000)
+	}
+	if err := s.store.UpdatePlatformCampaign(ctx, campaign); err != nil {
+		return campaign, db.Platform{}, err
+	}
+	s.auditPlatform(ctx, action, p, map[string]any{
+		"campaign_id": campaign.ID, "max_steps": campaign.MaxSteps, "max_attempts": campaign.MaxAttempts,
+	})
+	s.launchCampaign(campaign.ID, p)
+	return campaign, p, nil
+}
+
+func (s *Server) handleResumeCampaign(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r)
+	if err != nil {
+		mapError(w, err)
+		return
+	}
+	campaign, err := s.store.GetPlatformCampaign(r.Context(), id)
+	if err != nil {
+		mapError(w, err)
+		return
+	}
+	campaign, _, err = s.prepareCampaignResume(r.Context(), campaign, "platform.campaign.resume")
+	if err != nil {
+		var conflict campaignConflictError
+		if errors.As(err, &conflict) {
+			writeErr(w, http.StatusConflict, conflict.Error())
+			return
+		}
+		mapError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"campaign": campaign})
 }
 
 func (s *Server) handleGetCampaign(w http.ResponseWriter, r *http.Request) {
@@ -366,6 +432,7 @@ func (s *Server) startOrAdoptCampaignRun(ctx context.Context, p db.Platform, rem
 
 func (s *Server) runCampaignChallenge(ctx context.Context, campaign *db.PlatformCampaign, p db.Platform, remote platform.Challenge) campaignChallengeResult {
 	var lastErr string
+	resumeRunID := int64(0)
 	for attempt := 1; attempt <= campaign.MaxAttempts; attempt++ {
 		if ctx.Err() != nil {
 			return campaignChallengeResult{kind: "failed", reason: "cancelled"}
@@ -378,7 +445,30 @@ func (s *Server) runCampaignChallenge(ctx context.Context, campaign *db.Platform
 		}
 		campaign.CurrentChallengeID = &ch.ID
 		s.saveCampaign(*campaign)
-		run, err := s.startOrAdoptCampaignRun(ctx, p, remote, ch, campaign.MaxSteps)
+		if resumeRunID == 0 {
+			// A campaign paused by a restart must continue the paused run for
+			// this challenge instead of starting from zero context.
+			if runs, lerr := s.store.ListSolverRuns(ctx, ch.ID, 20); lerr == nil {
+				for _, r := range runs {
+					if r.Status == "paused" {
+						resumeRunID = r.ID
+						break
+					}
+				}
+			}
+		}
+		var run db.SolverRun
+		if resumeRunID != 0 {
+			// Continue the same run so triage, notes, artifacts and the full
+			// transcript remain in context for the next attempt.
+			run, err = s.solver.ResumeRunWithDelta(ctx, authSubject, resumeRunID, campaign.MaxSteps)
+			if err != nil {
+				logbuf.Warnf("campaign", "campaign #%d resume run #%d failed: %v; starting a fresh run", campaign.ID, resumeRunID, err)
+				run, err = s.startOrAdoptCampaignRun(ctx, p, remote, ch, campaign.MaxSteps)
+			}
+		} else {
+			run, err = s.startOrAdoptCampaignRun(ctx, p, remote, ch, campaign.MaxSteps)
+		}
 		if err != nil {
 			if errors.Is(err, db.ErrRunActive) {
 				if runs, lerr := s.store.ListSolverRuns(ctx, ch.ID, 10); lerr == nil {
@@ -398,6 +488,7 @@ func (s *Server) runCampaignChallenge(ctx context.Context, campaign *db.Platform
 		runID := run.ID
 		campaign.CurrentRunID = &runID
 		s.saveCampaign(*campaign)
+		var nextResumeRunID int64
 
 		// Wait for the run to reach a terminal state. Waiting for human
 		// approval is visible on the campaign instead of being skipped.
@@ -437,6 +528,9 @@ func (s *Server) runCampaignChallenge(ctx context.Context, campaign *db.Platform
 						reason += ": " + cur.Error
 					}
 					lastErr = fmt.Sprintf("run #%d %s", cur.ID, reason)
+					if attempt < campaign.MaxAttempts && ctx.Err() == nil && (cur.Status == "exhausted" || cur.Status == "failed" || cur.Status == "paused") {
+						nextResumeRunID = cur.ID
+					}
 				}
 				break
 			}
@@ -450,6 +544,10 @@ func (s *Server) runCampaignChallenge(ctx context.Context, campaign *db.Platform
 		if campaign.Status == "waiting_approval" {
 			campaign.Status = "running"
 			s.saveCampaign(*campaign)
+		}
+		if nextResumeRunID != 0 {
+			resumeRunID = nextResumeRunID
+			continue
 		}
 	}
 	if lastErr == "" {

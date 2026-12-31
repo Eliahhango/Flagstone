@@ -116,6 +116,7 @@ func New(cfg config.Config, store *db.DB) (*Server, error) {
 	} else if !errors.Is(err, db.ErrNotFound) {
 		logbuf.Warnf("llm", "load active model connection failed: %v", err)
 	}
+	s.refreshLLMFallbacks(startupCtx)
 	if n, err := store.RecoverInterruptedSolverRuns(startupCtx); err != nil {
 		logbuf.Warnf("solver", "recover interrupted solver runs failed: %v", err)
 	} else if n > 0 {
@@ -127,6 +128,25 @@ func New(cfg config.Config, store *db.DB) (*Server, error) {
 		logbuf.Warnf("campaign", "marked %d interrupted platform campaign(s) as paused after restart", n)
 	}
 	s.handler = s.routes()
+	if cfg.AutoResumeCampaigns && mgr.Configured() {
+		resumeCtx, rcancel := context.WithTimeout(context.Background(), 15*time.Second)
+		paused, perr := store.ListPausedPlatformCampaigns(resumeCtx, 20)
+		rcancel()
+		if perr != nil {
+			logbuf.Warnf("campaign", "list paused campaigns for auto-resume failed: %v", perr)
+		} else {
+			for _, c := range paused {
+				actx, acancel := context.WithTimeout(context.Background(), 10*time.Second)
+				updated, _, rerr := s.prepareCampaignResume(actx, c, "platform.campaign.auto_resume")
+				acancel()
+				if rerr != nil {
+					logbuf.Warnf("campaign", "auto-resume campaign #%d failed: %v", c.ID, rerr)
+					continue
+				}
+				logbuf.Infof("campaign", "auto-resumed campaign #%d after restart", updated.ID)
+			}
+		}
+	}
 	return s, nil
 }
 
@@ -202,11 +222,14 @@ func (s *Server) routes() http.Handler {
 	api.HandleFunc("GET /api/platforms/{id}/campaigns", s.handleListCampaigns)
 	api.HandleFunc("POST /api/platforms/{id}/campaigns", s.handleStartCampaign)
 	api.HandleFunc("GET /api/campaigns/{id}", s.handleGetCampaign)
+	api.HandleFunc("POST /api/campaigns/{id}/resume", s.handleResumeCampaign)
 	api.HandleFunc("POST /api/campaigns/{id}/cancel", s.handleCancelCampaign)
 
 	api.HandleFunc("GET /api/findings", s.handleListFindings)
 	api.HandleFunc("POST /api/findings", s.handleCreateFinding)
 	api.HandleFunc("GET /api/findings/{id}", s.handleGetFinding)
+	api.HandleFunc("GET /api/findings/{id}/bundle", s.handleFindingBundle)
+	api.HandleFunc("POST /api/findings/{id}/report", s.handleGenerateFindingReport)
 	api.HandleFunc("PUT /api/findings/{id}", s.handleUpdateFinding)
 	api.HandleFunc("DELETE /api/findings/{id}", s.handleDeleteFinding)
 

@@ -645,6 +645,17 @@ func (s *Service) CancelRun(ctx context.Context, actor string, runID int64) (db.
 // ResumeRun resumes a paused, failed, exhausted, or cancelled run with a fresh
 // step budget delta. It refuses to create a second active run for a challenge.
 func (s *Service) ResumeRun(ctx context.Context, actor string, runID int64) (db.SolverRun, error) {
+	return s.resumeRun(ctx, actor, runID, 0)
+}
+
+// ResumeRunWithDelta resumes a run and adds an explicit step budget. Campaigns
+// use it to extend the same run (keeping triage, notes, PoC files and the full
+// transcript) across attempts instead of restarting from zero context.
+func (s *Service) ResumeRunWithDelta(ctx context.Context, actor string, runID int64, delta int) (db.SolverRun, error) {
+	return s.resumeRun(ctx, actor, runID, delta)
+}
+
+func (s *Service) resumeRun(ctx context.Context, actor string, runID int64, delta int) (db.SolverRun, error) {
 	if !s.manager.Configured() {
 		return db.SolverRun{}, provider.ErrNotConfigured
 	}
@@ -671,7 +682,9 @@ func (s *Service) ResumeRun(ctx context.Context, actor string, runID int64) (db.
 			return db.SolverRun{}, db.ErrRunActive
 		}
 	}
-	delta := s.resumeStepDelta
+	if delta < 1 {
+		delta = s.resumeStepDelta
+	}
 	if delta < 1 {
 		delta = 1
 	}
@@ -739,7 +752,8 @@ func (s *Service) DecideApproval(ctx context.Context, actor string, approvalID i
 	}
 	var pending plan
 	if err := json.Unmarshal([]byte(run.PendingAction), &pending); err != nil ||
-		(pending.Action != "http_probe" && pending.Action != "tcp_probe" && pending.Action != "http_session" && pending.Action != "tcp_session") {
+		(pending.Action != "http_probe" && pending.Action != "tcp_probe" && pending.Action != "http_session" &&
+			pending.Action != "tcp_session" && pending.Action != "port_scan" && pending.Action != "http_fuzz") {
 		now := time.Now()
 		run.Status = "failed"
 		run.Error = "approved action payload was invalid"
@@ -760,6 +774,9 @@ func (s *Service) DecideApproval(ctx context.Context, actor string, approvalID i
 	}
 	newScope, added := addScopeEntries(run.ApprovedScope, targets)
 	run.ApprovedScope = newScope
+	if proxy := s.proxyForRun(run.ID); proxy != nil {
+		proxy.setScope(run.ApprovedScope)
+	}
 	if len(added) > 0 {
 		s.audit(ctx, actor, "solver.scope.approve", run.ChallengeID, fmt.Sprintf("run:%d", run.ID), map[string]any{
 			"run_id": run.ID, "approval_id": approval.ID, "scope": scopeStrings(added),
@@ -774,16 +791,30 @@ func (s *Service) DecideApproval(ctx context.Context, actor string, approvalID i
 	var out string
 	switch pending.Action {
 	case "tcp_probe":
+		probeStart := time.Now()
 		out, err = executeTCPProbe(execCtx, pending)
+		tcpErr := ""
+		if err != nil {
+			tcpErr = err.Error()
+		}
+		recordTraffic(sessionDir, TrafficRecord{RunID: run.ID, Action: "tcp_probe",
+			Target:        net.JoinHostPort(pending.Host, fmt.Sprintf("%d", pending.Port)),
+			RequestSHA256: sha256Hex([]byte(pending.Data)), RequestBytes: len(pending.Data),
+			ResponsePreview: previewText([]byte(out), 500), Error: tcpErr,
+			DurationMS: int(time.Since(probeStart).Milliseconds())})
 	case "http_session":
-		out, err = executeHTTPSession(execCtx, pending, run.ApprovedScope, sessionDir)
+		out, err = executeHTTPSessionCore(execCtx, pending, run.ApprovedScope, sessionDir, run.ID)
 		if err == nil {
 			s.auditSessionPersist(execCtx, run, sessionDir)
 		}
 	case "tcp_session":
-		out, err = executeTCPSession(execCtx, pending)
+		out, err = executeTCPSessionCore(execCtx, pending, sessionDir, run.ID)
+	case "port_scan":
+		out, err = executePortScan(execCtx, pending, sessionDir, run.ID)
+	case "http_fuzz":
+		out, err = executeHTTPFuzz(execCtx, pending, run.ApprovedScope, sessionDir, run.ID)
 	default:
-		out, err = executeHTTPProbe(execCtx, pending, run.ApprovedScope)
+		out, err = executeHTTPProbeCore(execCtx, pending, run.ApprovedScope, sessionDir, run.ID)
 	}
 	step := db.SolverStep{
 		RunID: run.ID, StepNumber: run.StepsUsed, Kind: pending.Action, Action: pending.Action,
@@ -819,6 +850,22 @@ func (s *Service) runLoop(ctx context.Context, runID int64) {
 		return
 	}
 	if run.Status != "queued" && run.Status != "running" {
+		return
+	}
+	if run.TotalTokens >= s.maxTokens {
+		now := time.Now()
+		run.Status = "exhausted"
+		run.Error = fmt.Sprintf("token budget exhausted (%d/%d) without a verified flag", run.TotalTokens, s.maxTokens)
+		run.PendingAction = ""
+		run.ApprovalID = nil
+		run.FinishedAt = &now
+		if err := s.store.UpdateSolverRun(ctx, run); err != nil {
+			logbuf.Warnf("solver", "update token-exhausted run #%d failed: %v", runID, err)
+		}
+		s.audit(context.Background(), "solver", "solver.run.exhausted", run.ChallengeID, run.ChallengeTitle, map[string]any{
+			"run_id": run.ID, "reason": "token_budget", "total_tokens": run.TotalTokens, "max_tokens": s.maxTokens,
+		})
+		logbuf.Warnf("solver", "run #%d exhausted token budget (%d/%d)", run.ID, run.TotalTokens, s.maxTokens)
 		return
 	}
 	if run.StartedAt == nil {
@@ -862,8 +909,19 @@ func (s *Service) runLoop(ctx context.Context, runID int64) {
 			})
 		}()
 	}
-	// Each step may use up to 1 initial model call + 2 parse-retry calls.
-	client, ok := s.manager.CloneForRun((run.MaxSteps+1)*3, s.maxTokens)
+	// Each remaining step may use up to 1 initial model call + 2 parse-retry
+	// calls, plus one report-writer call after a flag submission. The token
+	// budget is cumulative for the whole run across resumes.
+	remainingTokens := s.maxTokens - run.TotalTokens
+	if remainingTokens <= 0 {
+		s.failRun(ctx, run.ID, fmt.Sprintf("token budget exhausted (%d/%d)", run.TotalTokens, s.maxTokens))
+		return
+	}
+	remainingSteps := run.MaxSteps - run.StepsUsed
+	if remainingSteps < 1 {
+		remainingSteps = 1
+	}
+	client, ok := s.manager.CloneForRun(remainingSteps*3+1, remainingTokens)
 	if !ok {
 		s.failRun(ctx, run.ID, provider.ErrNotConfigured.Error())
 		return
@@ -911,7 +969,8 @@ func (s *Service) runLoop(ctx context.Context, runID int64) {
 		}
 		files, _ := listWorkspaceFiles(dir)
 		steps, _ := s.store.ListSolverSteps(ctx, current.ID)
-		prompt := buildPromptWithBudget(ch, current, files, steps, dir, s.loadPlaybookIndex(ch), s.promptBudget) + s.servicePromptSection(current.ID)
+		prompt := buildPromptWithBudget(ch, current, files, steps, dir, s.loadPlaybookIndex(ch), s.promptBudget) +
+			evidenceGraphPromptSection(ch, dir, files, steps) + s.servicePromptSection(current.ID)
 		completionTokens := s.completionTokens
 		if completionTokens == defaultCompletionTokens {
 			if profileMax := s.manager.MaxOutputTokens(); profileMax > 0 {
@@ -974,6 +1033,20 @@ func (s *Service) runLoop(ctx context.Context, runID int64) {
 			return
 		}
 		if out.finalStatus != "" {
+			if out.finalStatus == "solved" || out.finalStatus == "needs_verification" {
+				reportRun := current
+				reportRun.Status = out.finalStatus
+				reportRun.FlagCandidate = out.flagCandidate
+				reportRun.FlagVerified = out.flagVerified
+				reportRun.WriteupPath = out.writeupPath
+				reportRun.Summary = out.summary
+				reportRun.Error = out.errorText
+				tokens, rerr := s.writeAutoFindingReport(ctx, client, ch, reportRun)
+				current.TotalTokens += tokens
+				if rerr != nil {
+					logbuf.Warnf("solver", "run #%d detailed report writer fell back to the generated report: %v", current.ID, rerr)
+				}
+			}
 			now := time.Now()
 			current.Status = out.finalStatus
 			current.FlagCandidate = out.flagCandidate
@@ -1146,6 +1219,14 @@ func planInput(p plan) string {
 		b, _ := json.Marshal(map[string]any{"host": p.Host, "port": p.Port, "framing": p.Framing, "exchanges": len(p.Exchanges)})
 		return string(b)
 	}
+	if p.Action == "port_scan" {
+		b, _ := json.Marshal(map[string]any{"host": p.Host, "ports": p.Ports})
+		return string(b)
+	}
+	if p.Action == "http_fuzz" {
+		b, _ := json.Marshal(map[string]any{"method": p.Method, "url": p.URL, "paths": len(p.Paths), "preview": truncateText(strings.Join(p.Paths, ","), 300)})
+		return string(b)
+	}
 	if p.Path != "" {
 		return p.Path
 	}
@@ -1294,7 +1375,7 @@ func (s *Service) executeAction(ctx context.Context, ch db.Challenge, run db.Sol
 			return actionOutcome{kind: "http_session", output: "invalid HTTP session target", errText: terr.Error()}
 		}
 		if scopeContainsAll(run.ApprovedScope, targets) {
-			out, err := executeHTTPSession(ctx, p, run.ApprovedScope, dir)
+			out, err := executeHTTPSessionCore(ctx, p, run.ApprovedScope, dir, run.ID)
 			if err != nil {
 				return actionOutcome{kind: "http_session", output: truncateText(out, MaxOutputBytes), errText: err.Error()}
 			}
@@ -1326,7 +1407,7 @@ func (s *Service) executeAction(ctx context.Context, ch db.Challenge, run db.Sol
 			return actionOutcome{kind: "tcp_session", output: "invalid TCP session target", errText: terr.Error()}
 		}
 		if scopeContainsAll(run.ApprovedScope, targets) {
-			out, err := executeTCPSession(ctx, p)
+			out, err := executeTCPSessionCore(ctx, p, dir, run.ID)
 			if err != nil {
 				return actionOutcome{kind: "tcp_session", output: truncateText(out, MaxOutputBytes), errText: err.Error()}
 			}
@@ -1346,6 +1427,69 @@ func (s *Service) executeAction(ctx context.Context, ch db.Challenge, run db.Sol
 		})
 		return actionOutcome{
 			kind: "approval", output: fmt.Sprintf("awaiting human approval #%d for tcp_session target outside approved scope: %s", approval.ID, strings.Join(scopeStrings(targets), ", ")),
+			approval: &approval, pendingAction: string(pending),
+		}
+	case "port_scan":
+		if err := normalizePortScanPlan(&p); err != nil {
+			return actionOutcome{kind: "port_scan", output: "invalid port scan", errText: err.Error()}
+		}
+		targets, terr := sessionScopeEntries(p)
+		if terr != nil {
+			return actionOutcome{kind: "port_scan", output: "invalid port scan target", errText: terr.Error()}
+		}
+		if scopeContainsAll(run.ApprovedScope, targets) {
+			out, err := executePortScan(ctx, p, dir, run.ID)
+			if err != nil {
+				return actionOutcome{kind: "port_scan", output: truncateText(out, MaxOutputBytes), errText: err.Error()}
+			}
+			return actionOutcome{kind: "port_scan", output: out}
+		}
+		payload := db.MarshalRunPayload(map[string]any{
+			"host": p.Host, "ports": p.Ports, "scope": scopeStrings(targets), "ports_count": len(targets),
+			"thought": p.Thought, "run_id": run.ID, "outside_scope": true,
+		})
+		approval, err := s.store.CreateRunApproval(ctx, ch.ID, run.ID, "network_scan", payload)
+		if err != nil {
+			return actionOutcome{kind: "port_scan", output: "could not create approval", errText: err.Error()}
+		}
+		pending, _ := json.Marshal(p)
+		s.audit(ctx, "solver", "approval.request", ch.ID, fmt.Sprintf("approval:%d", approval.ID), map[string]any{
+			"approval_id": approval.ID, "run_id": run.ID, "action": "port_scan", "host": p.Host, "port_count": len(targets),
+		})
+		return actionOutcome{
+			kind: "approval", output: fmt.Sprintf("awaiting human approval #%d for port_scan of %s (%d ports): %s", approval.ID, p.Host, len(targets), truncateText(p.Ports, 300)),
+			approval: &approval, pendingAction: string(pending),
+		}
+	case "http_fuzz":
+		if err := normalizeHTTPFuzzPlan(&p); err != nil {
+			return actionOutcome{kind: "http_fuzz", output: "invalid HTTP fuzz plan", errText: err.Error()}
+		}
+		targets, terr := sessionScopeEntries(p)
+		if terr != nil {
+			return actionOutcome{kind: "http_fuzz", output: "invalid HTTP fuzz target", errText: terr.Error()}
+		}
+		if scopeContainsAll(run.ApprovedScope, targets) {
+			out, err := executeHTTPFuzz(ctx, p, run.ApprovedScope, dir, run.ID)
+			if err != nil {
+				return actionOutcome{kind: "http_fuzz", output: truncateText(out, MaxOutputBytes), errText: err.Error()}
+			}
+			s.auditSessionPersist(ctx, run, dir)
+			return actionOutcome{kind: "http_fuzz", output: out}
+		}
+		payload := db.MarshalRunPayload(map[string]any{
+			"method": p.Method, "url": p.URL, "paths": len(p.Paths), "path_preview": truncateText(strings.Join(p.Paths, ", "), 500),
+			"scope": scopeStrings(targets), "thought": p.Thought, "run_id": run.ID, "outside_scope": true,
+		})
+		approval, err := s.store.CreateRunApproval(ctx, ch.ID, run.ID, "network_fuzz", payload)
+		if err != nil {
+			return actionOutcome{kind: "http_fuzz", output: "could not create approval", errText: err.Error()}
+		}
+		pending, _ := json.Marshal(p)
+		s.audit(ctx, "solver", "approval.request", ch.ID, fmt.Sprintf("approval:%d", approval.ID), map[string]any{
+			"approval_id": approval.ID, "run_id": run.ID, "action": "http_fuzz", "url": p.URL, "paths": len(p.Paths), "scope": scopeStrings(targets),
+		})
+		return actionOutcome{
+			kind: "approval", output: fmt.Sprintf("awaiting human approval #%d for http_fuzz of %s (%d paths) outside approved scope: %s", approval.ID, p.URL, len(p.Paths), strings.Join(scopeStrings(targets), ", ")),
 			approval: &approval, pendingAction: string(pending),
 		}
 	case "submit":

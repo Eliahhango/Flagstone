@@ -147,6 +147,9 @@ func TestPlatformCampaignAutoSolvesAndGeneratesFinding(t *testing.T) {
 			t.Fatalf("auto finding missing %s: %s", field, body)
 		}
 	}
+	if f["proof_level"] != "verified" {
+		t.Fatalf("auto finding should be verified proof: %s", body)
+	}
 	if f["auto_generated"] != true || f["challenge_id"] == nil || f["run_id"] == nil || f["platform_id"] == nil {
 		t.Fatalf("auto finding links missing: %s", body)
 	}
@@ -178,6 +181,18 @@ func TestPlatformCampaignAutoSolvesAndGeneratesFinding(t *testing.T) {
 	if status != http.StatusOK || len(decodeMap(t, body)["findings"].([]any)) != 1 {
 		t.Fatalf("filter findings: %d %s", status, body)
 	}
+	// Evidence bundle carries proof level, traffic chain state and artifact hashes.
+	status, body = e.do(t, http.MethodGet, fmt.Sprintf("/api/findings/%d/bundle", findingID), e.token, nil)
+	if status != http.StatusOK {
+		t.Fatalf("finding bundle: %d %s", status, body)
+	}
+	bundle := decodeMap(t, body)
+	if bundle["proof_level"] != "verified" || bundle["traffic_chain_valid"] != true || bundle["bundle_sha256"] == "" {
+		t.Fatalf("finding bundle incomplete: %s", body)
+	}
+	if artifacts, _ := bundle["artifacts"].([]any); len(artifacts) == 0 {
+		t.Fatalf("finding bundle missing workspace artifacts: %s", body)
+	}
 	// Campaign conflict: a second running campaign cannot start for the same platform.
 	// (Completed campaign no longer conflicts, so test that a new one can start.)
 
@@ -199,6 +214,18 @@ func TestPlatformCampaignAutoSolvesAndGeneratesFinding(t *testing.T) {
 		t.Fatalf("create manual finding: %d %s", status, body)
 	}
 	manualID := intFrom(decodeMap(t, body)["finding"].(map[string]any)["id"])
+	// Search filters across all findings, not only the loaded page.
+	status, body = e.do(t, http.MethodGet, "/api/findings?q=metadata", e.token, nil)
+	if status != http.StatusOK {
+		t.Fatalf("search findings: %d %s", status, body)
+	}
+	searched := decodeMap(t, body)["findings"].([]any)
+	if len(searched) != 1 || searched[0].(map[string]any)["id"] != float64(manualID) {
+		t.Fatalf("unexpected search results: %s", body)
+	}
+	if status, _ := e.do(t, http.MethodGet, "/api/findings?q="+strings.Repeat("x", 201), e.token, nil); status != http.StatusBadRequest {
+		t.Fatalf("oversized search query should be 400, got %d", status)
+	}
 	if status, _ := e.do(t, http.MethodGet, fmt.Sprintf("/api/findings/%d", manualID), e.token, nil); status != http.StatusOK {
 		t.Fatalf("get manual finding: %d", status)
 	}

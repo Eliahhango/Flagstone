@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type rec struct {
@@ -80,6 +82,55 @@ func TestCompleteAndBudget(t *testing.T) {
 	}
 	if r.calls != 2 || r.tokens != 14 || r.failed != 0 {
 		t.Fatalf("unexpected usage record %+v", r)
+	}
+}
+
+func TestTransientHTTPErrorRetriesSingleConnection(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&hits, 1) == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"rate limited"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"m","choices":[{"message":{"content":"OK"}}],"usage":{"total_tokens":7}}`))
+	}))
+	defer srv.Close()
+	old := providerRetryBackoff
+	providerRetryBackoff = time.Millisecond
+	defer func() { providerRetryBackoff = old }()
+	r := &rec{}
+	c := New(srv.URL, "m", "k", 3, 100, r)
+	res, err := c.Complete(context.Background(), "hi", 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Content != "OK" || res.CallsUsed != 2 || atomic.LoadInt32(&hits) != 2 {
+		t.Fatalf("expected retry then success, result=%+v hits=%d", res, hits)
+	}
+	if r.failed != 1 || r.calls != 2 {
+		t.Fatalf("unexpected usage records: %+v", r)
+	}
+}
+
+func TestClientErrorDoesNotRetry(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"message":"bad request"}}`))
+	}))
+	defer srv.Close()
+	old := providerRetryBackoff
+	providerRetryBackoff = time.Millisecond
+	defer func() { providerRetryBackoff = old }()
+	c := New(srv.URL, "m", "k", 3, 100, nil)
+	if _, err := c.Complete(context.Background(), "hi", 8); err == nil {
+		t.Fatal("expected 400 error")
+	}
+	if atomic.LoadInt32(&hits) != 1 {
+		t.Fatalf("400 should not be retried, hits=%d", hits)
 	}
 }
 

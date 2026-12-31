@@ -24,6 +24,33 @@ func llmProviderConfig(p db.LLMProfile) provider.Config {
 	}
 }
 
+// refreshLLMFallbacks makes every inactive saved connection an automatic
+// fallback, in saved order. The active connection is always tried first. This
+// gives solver runs resilience against rate limits, outages and bad keys
+// without an extra UI step.
+func (s *Server) refreshLLMFallbacks(ctx context.Context) {
+	profiles, err := s.store.ListLLMProfiles(ctx)
+	if err != nil {
+		logbuf.Warnf("llm", "load fallback model connections failed: %v", err)
+		return
+	}
+	fallbacks := make([]provider.Config, 0, len(profiles))
+	for _, p := range profiles {
+		if p.IsActive {
+			continue
+		}
+		full, gerr := s.store.GetLLMProfile(ctx, p.ID)
+		if gerr != nil {
+			continue
+		}
+		fallbacks = append(fallbacks, llmProviderConfig(full))
+	}
+	s.provider.SetFallbacks(fallbacks)
+	if len(fallbacks) > 0 {
+		logbuf.Infof("llm", "configured %d automatic fallback model connection(s)", len(fallbacks))
+	}
+}
+
 type llmProfileRequest struct {
 	Name        string `json:"name"`
 	Format      string `json:"format"`
@@ -159,6 +186,7 @@ func (s *Server) handleCreateLLMProfile(w http.ResponseWriter, r *http.Request) 
 		}
 		s.provider.UseProfile(saved.Name, llmProviderConfig(saved))
 	}
+	s.refreshLLMFallbacks(r.Context())
 	_, _ = s.store.AppendAudit(r.Context(), authSubject, "llm.profile.create", nil, "llm_profile:"+saved.Name, map[string]any{
 		"profile_id": saved.ID, "format": saved.Format, "model": saved.Model, "base_url": saved.BaseURL,
 		"active": saved.IsActive, "has_api_key": saved.APIKey != "",
@@ -206,6 +234,7 @@ func (s *Server) handleUpdateLLMProfile(w http.ResponseWriter, r *http.Request) 
 		}
 		s.provider.UseProfile(saved.Name, llmProviderConfig(saved))
 	}
+	s.refreshLLMFallbacks(r.Context())
 	_, _ = s.store.AppendAudit(r.Context(), authSubject, "llm.profile.update", nil, "llm_profile:"+saved.Name, map[string]any{
 		"profile_id": saved.ID, "format": saved.Format, "model": saved.Model, "base_url": saved.BaseURL,
 		"active": saved.IsActive, "has_api_key": saved.APIKey != "",
@@ -234,6 +263,7 @@ func (s *Server) handleActivateLLMProfile(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.provider.UseProfile(p.Name, llmProviderConfig(p))
+	s.refreshLLMFallbacks(r.Context())
 	_, _ = s.store.AppendAudit(r.Context(), authSubject, "llm.profile.activate", nil, "llm_profile:"+p.Name, map[string]any{
 		"profile_id": p.ID, "format": p.Format, "model": p.Model,
 	})
@@ -264,6 +294,7 @@ func (s *Server) handleDeleteLLMProfile(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusInternalServerError, "delete model connection failed")
 		return
 	}
+	s.refreshLLMFallbacks(r.Context())
 	_, _ = s.store.AppendAudit(r.Context(), authSubject, "llm.profile.delete", nil, "llm_profile:"+p.Name, map[string]any{
 		"profile_id": p.ID, "format": p.Format, "model": p.Model,
 	})

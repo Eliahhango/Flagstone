@@ -49,6 +49,10 @@ interface ProbePayload {
   outside_scope?: boolean;
   thought?: string;
   run_id?: number;
+  ports?: string;
+  ports_count?: number;
+  paths?: number;
+  path_preview?: string;
 }
 
 function parsePayload(raw: string): ProbePayload {
@@ -67,6 +71,8 @@ function actionLabel(action: string) {
   if (action === "network_session") return "Network session";
   if (action === "http_session") return "HTTP session";
   if (action === "tcp_session") return "TCP session";
+  if (action === "network_scan") return "TCP port scan";
+  if (action === "network_fuzz") return "HTTP route fuzz";
   return action.replaceAll("_", " ");
 }
 
@@ -74,6 +80,10 @@ function targetSummary(a: RunApproval): string {
   const p = parsePayload(a.payload);
   if (p.urls && p.urls.length > 0) {
     return `${(p.method || "GET").toUpperCase()} ${p.urls.length} request(s): ${p.urls.join(", ")}`;
+  }
+  if (p.ports) return `TCP scan ${p.host || "?"} ports ${p.ports}${p.ports_count ? ` (${p.ports_count})` : ""}`;
+  if (p.path_preview !== undefined || p.paths !== undefined) {
+    return `${(p.method || "GET").toUpperCase()} fuzz ${p.url || "?"} (${p.paths ?? 0} paths)`;
   }
   if (p.url) return `${(p.method || "GET").toUpperCase()} ${p.url}`;
   if (p.host) return `TCP ${p.host}:${p.port ?? "?"}${p.framing ? ` (${p.framing})` : ""}`;
@@ -100,7 +110,12 @@ export default function ApprovalsPage() {
   const approvals = data?.approvals ?? [];
   const pendingCount = data?.pending_count ?? 0;
   const targetPayload = target ? parsePayload(target.payload) : {};
-  const targetIsTCP = target?.action === "tcp_probe" || target?.action === "tcp_session" || !!targetPayload.host;
+  const isScan = target?.action === "network_scan" || !!targetPayload.ports;
+  const isFuzz = target?.action === "network_fuzz" || targetPayload.path_preview !== undefined;
+  const targetIsTCP =
+    target?.action === "tcp_probe" ||
+    target?.action === "tcp_session" ||
+    (!!targetPayload.host && !!targetPayload.port);
   const isSession = target?.action === "network_session" || !!targetPayload.urls || !!targetPayload.exchanges;
 
   async function decide(approve: boolean) {
@@ -273,7 +288,41 @@ export default function ApprovalsPage() {
                     </pre>
                   </div>
                 ) : null}
-                {!isSession ? (
+                {isScan ? (
+                  <>
+                    <div>
+                      <span className="text-muted-foreground text-xs">TCP connect scan target</span>
+                      <p className="break-all font-mono text-xs">
+                        {targetPayload.host}:{targetPayload.ports}
+                      </p>
+                      <p className="text-muted-foreground text-xs">
+                        Bounded TCP connect scan with short service banners. No exploit payload is sent.
+                      </p>
+                    </div>
+                  </>
+                ) : null}
+                {isFuzz ? (
+                  <>
+                    <div>
+                      <span className="text-muted-foreground text-xs">Fuzz target</span>
+                      <p className="break-all font-mono text-xs">
+                        {(targetPayload.method || "GET").toUpperCase()} {targetPayload.url}
+                      </p>
+                    </div>
+                    <div>
+                      <span className="text-muted-foreground text-xs">
+                        Paths ({targetPayload.paths ?? 0})
+                      </span>
+                      <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap rounded-md bg-background/60 p-2 font-mono text-[11px]">
+                        {targetPayload.path_preview || "(none)"}
+                      </pre>
+                      <p className="text-muted-foreground text-xs">
+                        Bounded GET/POST requests under this base URL. Redirects are not followed; session cookies are reused.
+                      </p>
+                    </div>
+                  </>
+                ) : null}
+                {!isSession && !isScan && !isFuzz ? (
                   targetIsTCP ? (
                   <>
                     <div>
